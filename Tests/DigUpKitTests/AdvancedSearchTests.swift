@@ -95,6 +95,25 @@ import Testing
         }
     }
 
+    @Test func mixedPhrasesKeepLatinWordBoundariesAtEitherEnd() throws {
+        let store = try IndexStore(directory: folder)
+        _ = try add(store, 1, "/notes/a.md", "我们发布量化设计 AGENT。AI 量化设计工具。")
+        _ = try add(store, 2, "/notes/b.md", "我们发布量化设计 Agents。OpenAI 量化设计工具。")
+        let searcher = try Searcher(store: store)
+        for q in [#""量化设计 Agent""#, #""AI 量化设计""#] {
+            let hits = try searcher.search(q, queryVector: nil)
+            #expect(hits.map(\.path) == ["/notes/a.md"])
+        }
+    }
+
+    @Test func punctuationOnlyPhrasesAllowWhitespaceButRequireBothParts() throws {
+        let store = try IndexStore(directory: folder)
+        _ = try add(store, 1, "/notes/a.md", "section ---\n--- end")
+        _ = try add(store, 2, "/notes/b.md", "section --- end")
+        let hits = try Searcher(store: store).search(#""---  ---""#, queryVector: nil)
+        #expect(hits.map(\.path) == ["/notes/a.md"])
+    }
+
     @Test func punctuationStopwordsAndChineseAreLiteral() throws {
         let store = try IndexStore(directory: folder)
         _ = try add(store, 1, "/notes/a.md", "我们发布量化设计工具。 We design for the agent. C++ (v2).")

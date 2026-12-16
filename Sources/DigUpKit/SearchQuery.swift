@@ -130,21 +130,30 @@ struct QuotedPhrase {
         let parts = phrase.split(whereSeparator: \.isWhitespace).map(String.init)
         let literal = parts.map(NSRegularExpression.escapedPattern(for:)).joined(separator: #"\s+"#)
         let word = #"[\p{L}\p{M}\p{N}]"#
-        let left = parts.first?.first?.isLetter == true || parts.first?.first?.isNumber == true
-        let right = parts.last?.last?.isLetter == true || parts.last?.last?.isNumber == true
+        func isIdeograph(_ scalar: Unicode.Scalar) -> Bool {
+            (0x3040...0x30ff).contains(scalar.value) || (0x3400...0x9fff).contains(scalar.value)
+        }
+        // Each edge is independent. In “量化设计 Agent”, the Chinese text can be inside
+        // a longer run, but the final word still has to end after "Agent".
+        func needsBoundary(_ edge: Character?) -> Bool {
+            guard let edge, edge.isLetter || edge.isNumber else { return false }
+            return !edge.unicodeScalars.contains(where: isIdeograph)
+        }
+        let prefix = needsBoundary(parts.first?.first) ? "(?<!\(word))" : ""
+        let suffix = needsBoundary(parts.last?.last) ? "(?!\(word))" : ""
+        expression = try NSRegularExpression(pattern: prefix + literal + suffix, options: .caseInsensitive)
+
         // unicode61 stores an entire run of ideographs as one token. A substring in such
         // a run (or punctuation alone) can't be retrieved by an FTS phrase.
-        let ideographs = phrase.unicodeScalars.contains {
-            (0x3040...0x30ff).contains($0.value) || (0x3400...0x9fff).contains($0.value)
-        }
-        let prefix = left && !ideographs ? "(?<!\(word))" : ""
-        let suffix = right && !ideographs ? "(?!\(word))" : ""
-        expression = try NSRegularExpression(pattern: prefix + literal + suffix, options: .caseInsensitive)
+        let ideographs = phrase.unicodeScalars.contains(where: isIdeograph)
         usesFTS = !ideographs && phrase.contains(where: { $0.isLetter || $0.isNumber })
         if !usesFTS {
-            let key = parts.first(where: { $0.unicodeScalars.contains(where: { !$0.isASCII }) }) ?? phrase
-            predicate = "instr(lower(CASE WHEN s.kind = 'name' THEN fts.name ELSE coalesce(fts.original, fts.body) END), ?) > 0"
-            bindings = [.text(key.lowercased())]
+            // Use one literal run so the SQL prefilter never imposes exact whitespace
+            // or SQLite's ASCII-only case folding on the full phrase.
+            let runs = phrase.split { $0.isWhitespace || $0.isCased }
+            let key = runs.max(by: { $0.count < $1.count }).map(String.init) ?? ""
+            predicate = "instr(CASE WHEN s.kind = 'name' THEN fts.name ELSE coalesce(fts.original, fts.body) END, ?) > 0"
+            bindings = [.text(key)]
         } else {
             predicate = "fts MATCH ?"
             let escaped = SearchText.normalized(phrase).replacingOccurrences(of: "\"", with: "\"\"")
