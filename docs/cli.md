@@ -36,7 +36,13 @@ Use `--code` for the separate code index and `--keywords-only` to skip model loa
 ```sh
 digup status --in "$HOME/Documents" --json
 digup search --in "$HOME/Documents" --kind doc,pdf -n 5 --json -- "travel reimbursement"
+digup search --json -- 'filetype:pdf in:~/Downloads "quantization aware training"'
 ```
+
+With a build that lists `filetype:` in `digup --help`, the CLI understands the same
+[advanced searches](../README.md#advanced-search) as the Mac app. The outer single quotes in
+the last example keep the double quotes in the query. An inline `in:` restriction intersects
+with the directories supplied through `--in`, and `filetype:` intersects with `--kind`.
 
 The database connection is read-only, but [SQLite](https://www.sqlite.org/wal.html#read_only_databases)
 can create `-wal` and `-shm` files beside the database. If SQLite cannot open the index after the app quits, reopen DigUp

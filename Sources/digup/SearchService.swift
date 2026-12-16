@@ -283,7 +283,9 @@ final class SearchService: @unchecked Sendable {   // its state is guarded by `l
     // MARK: The query encoder
 
     /// The query's vector (cached), or nil when the encoder can't run: keyword results still work.
-    private func vector(for text: String, code: Bool) -> [Float]? {
+    private func vector(for query: String, code: Bool) -> [Float]? {
+        let text = SearchQuery(query).text
+        guard !text.isEmpty else { return nil }
         lastQuery = Date()
         let key = (code ? "code\u{0}" : "") + text
         if let cached = vectorCache[key] { return cached }

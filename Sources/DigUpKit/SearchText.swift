@@ -98,6 +98,13 @@ public enum SearchText {
         let count: Int
         let phrase: Bool
 
+        init(exact: Range<String.Index>) {
+            marks = [exact]
+            focus = exact
+            count = 1
+            phrase = true
+        }
+
         init?(_ text: String, terms: [String]) {
             guard !terms.isEmpty else { return nil }
             let folded = Folded(text)
@@ -162,8 +169,9 @@ public enum SearchText {
         }
     }
 
-    public static func preview(_ text: String, terms: [String], fallbackWords: [String]) -> String {
-        let passage = Passage(text, terms: terms) ?? Passage(text, terms: fallbackWords)
+    public static func preview(_ text: String, terms: [String], fallbackWords: [String], exact: String? = nil) -> String {
+        let verified = exact.flatMap { try? QuotedPhrase($0).range(in: text) }.map(Passage.init(exact:))
+        let passage = verified ?? Passage(text, terms: terms) ?? Passage(text, terms: fallbackWords)
         let anchor = passage?.focus.lowerBound ?? text.startIndex
         var start = passage?.contextStart(in: text, limit: 48) ?? text.startIndex
         if start > text.startIndex, text.distance(from: start, to: anchor) == 48,

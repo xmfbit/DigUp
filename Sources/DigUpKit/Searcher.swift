@@ -32,7 +32,6 @@ public final class Searcher {
     let store: IndexStore
     // Snapshot the folder selection for candidate files and keyword matching, even across reloads.
     private let fileScope: String
-    private let segmentScope: String
     private let bindings: [SQLValue]
     private var matrix: VectorStorage?   // rows × 768 float16, row-major
     private var rowFile: [Int64] = []
@@ -56,7 +55,6 @@ public final class Searcher {
     public init(store: IndexStore, loadVectors: Bool = true) throws {
         self.store = store
         fileScope = store.scopeSQL
-        segmentScope = store.segmentScopeSQL
         bindings = store.scopeValues
         if loadVectors { try reload() } else { try reloadFiles() }
     }
@@ -120,21 +118,76 @@ public final class Searcher {
     public static let wordWeight = 2.0
     public static let codeWordWeight = 1.0
 
-    public func search(_ text: String, queryVector: [Float]?, kinds: Set<FileKind>? = nil, limit: Int = 20,
+    private typealias WordHit = (file: Int64, segment: Int64, snippet: String?)
+
+    /// Each quoted phrase is mandatory, but two phrases can occur on different pages of one file.
+    /// Keep a verified passage for display. A folder name alone never satisfies a quote.
+    private func requiredMatches(_ phrases: [String], scope: QueryScope) throws -> [WordHit] {
+        var matches = [WordHit]()
+        for (index, phrase) in phrases.enumerated() {
+            let exact = try QuotedPhrase(phrase)
+            var seen = Set<Int64>()
+            let previous = Set(matches.map(\.file))
+            let order = exact.usesFTS ? "bm25(fts, 3.0, 1.0)" : "s.id"
+            try store.db.query("""
+                SELECT s.file, s.id, CASE WHEN s.kind = 'name' THEN fts.name ELSE coalesce(fts.original, fts.body) END
+                FROM fts JOIN segments s ON s.id = fts.rowid
+                WHERE \(exact.predicate)\(scope.segments) ORDER BY \(order)
+                """, exact.bindings + scope.values) { row in
+                let file = row.int(0)
+                guard !seen.contains(file), index == 0 || previous.contains(file),
+                      let body = row.text(2), let hit = exact.range(in: body) else { return }
+                seen.insert(file)
+                if index == 0 {
+                    let passage = SearchText.Passage(exact: hit)
+                    matches.append((file, row.int(1), SearchText.snippet(body, passage: passage)))
+                }
+            }
+            if index > 0 { matches.removeAll { !seen.contains($0.file) } }
+            if matches.isEmpty { break }
+        }
+        return matches
+    }
+
+    public func search(_ input: String, queryVector: [Float]?, kinds: Set<FileKind>? = nil, limit: Int = 20,
                        zGate: Double = 2.0, wordWeight: Double? = nil, prefixLast: Bool = false) throws -> [SearchHit] {
+        guard limit > 0 else { return [] }
+        let query = SearchQuery(input)
+        let text = query.freeText
+        let scope = QueryScope(query, base: fileScope, bindings: bindings, kinds: kinds)
+        let browse = query.hasFilters && query.text.isEmpty
+        let strict = !query.phrases.isEmpty
         let wordWeight = wordWeight ?? (isCode ? Self.codeWordWeight : Self.wordWeight)
-        if queryVector != nil, !vectorsLoaded { try reload() }
+        if queryVector != nil, !vectorsLoaded, !browse { try reload() }
         let fileKind = self.fileKind
-        let unrestricted = fileScope.isEmpty && kinds == nil
+        var words = [WordHit]()
+        var eligible: Set<Int64>?
+        if strict {
+            words = try requiredMatches(query.phrases, scope: scope)
+            if words.isEmpty { return [] }
+            eligible = Set(words.map(\.file))
+        } else if browse {
+            try store.db.query("""
+                SELECT id, (SELECT id FROM segments WHERE file = files.id AND kind = 'name')
+                FROM files WHERE 1\(scope.sql) ORDER BY mtime DESC, path LIMIT ?
+                """, scope.values + [.int(Int64(limit))]) { row in
+                words.append((row.int(0), row.int(1), nil))
+            }
+        } else if query.hasFilters, queryVector != nil {
+            var ids = Set<Int64>()
+            try store.db.query("SELECT id FROM files WHERE 1\(scope.sql)", scope.values) { ids.insert($0.int(0)) }
+            eligible = ids
+        }
         let allowed = { (file: Int64) -> Bool in
-            if unrestricted { return true }
-            guard let kind = fileKind[file] else { return false }   // reloadFiles includes only in-scope IDs
+            if let eligible { return eligible.contains(file) }
+            if self.fileScope.isEmpty && kinds == nil { return true }
+            guard let kind = fileKind[file] else { return false }
             return kinds?.contains(kind) ?? true
         }
 
         // Meaning: score every vector on this query's scale (`meaning`), keep each file's best segment.
         var best: [Int64: (z: Double, cosine: Double, row: Int)] = [:]
-        if let query = queryVector, query.count == Vectors.dimension, !rowFile.isEmpty {
+        if !browse, let query = queryVector, query.count == Vectors.dimension, !rowFile.isEmpty {
             let scores = score(query)
             let meaning = Self.meaning(scores, rowModality, setsScale: rowSetsScale)
             for row in 0..<scores.count where allowed(rowFile[row]) {
@@ -147,7 +200,6 @@ public final class Searcher {
         // ("quantize_row_q8_0_ref") is matched as one phrase, as it's written.
         let terms = Self.terms(text)
         let identifier = isCode ? CodeLookup.identifier(text) : nil
-        var words: [(file: Int64, segment: Int64, snippet: String?)] = []
         var coverage: [Int64: Double] = [:]   // share of the query's words found anywhere in the file
         var patterns = identifier.map { [CodeLookup.phrase($0)] } ?? Self.patterns(terms, prefixLast: prefixLast)
         // A word that's in no file as typed matches as the start of longer words, as the last word does while it's
@@ -157,12 +209,24 @@ public final class Searcher {
         // many words to stand for one.
         if identifier == nil {
             for index in terms.indices where terms[index].count >= 3 && !patterns[index].hasSuffix("*") {
-                if try !isIndexed(patterns[index]) { patterns[index] += "*" }
+                if try !isIndexed(patterns[index], scope: scope) { patterns[index] += "*" }
             }
         }
         let multiWord = !isCode && terms.count > 1
         var phrases = Set<Int64>(), nearby = Set<Int64>()
-        if !patterns.isEmpty {
+        if strict || browse {
+            // Extra unquoted words affect order only. Never admit another file through
+            // the semantic gate, prefix completion or the normal keyword coverage gate.
+            for match in words { coverage[match.file] = patterns.isEmpty ? 1 : 0.5 }
+            for pattern in patterns {
+                try store.db.query("""
+                    SELECT DISTINCT s.file FROM fts JOIN segments s ON s.id = fts.rowid
+                    WHERE fts MATCH ?\(scope.segments)
+                    """, [.text(pattern)] + scope.values) { row in
+                    if allowed(row.int(0)) { coverage[row.int(0), default: 0] += 0.5 / Double(patterns.count) }
+                }
+            }
+        } else if !patterns.isEmpty {
             var seen = Set<Int64>()
             // Retrieve phrases before the OR limit: a long document containing the phrase can
             // otherwise lose its place to hundreds of short segments repeating a common word.
@@ -172,8 +236,8 @@ public final class Searcher {
                     SELECT s.file, s.id, snippet(fts, 1, '«', '»', '…', 12), fts.original,
                            CASE WHEN s.kind != 'name' THEN fts.body END FROM fts
                     JOIN segments s ON s.id = fts.rowid
-                    WHERE fts MATCH ?\(segmentScope)\(content) ORDER BY bm25(fts, 3.0, 1.0) LIMIT 1000
-                    """, [.text(pattern)] + bindings) { row in
+                    WHERE fts MATCH ?\(scope.segments)\(content) ORDER BY bm25(fts, 3.0, 1.0) LIMIT 1000
+                    """, [.text(pattern)] + scope.values) { row in
                     let file = row.int(0)
                     guard words.count < 100, allowed(file), !seen.contains(file) else { return }
                     let original = row.text(3)
@@ -227,16 +291,20 @@ public final class Searcher {
         let wordRank = Dictionary(words.enumerated().map { ($0.element.file, ($0.offset + 1, $0.element)) },
                                   uniquingKeysWith: { first, _ in first })
         var hits: [SearchHit] = []
-        for (file, score) in scored.sorted(by: { $0.value > $1.value || ($0.value == $1.value && $0.key < $1.key) })
-            .prefix(limit) {
+        let ranked = scored.sorted { lhs, rhs in
+            if lhs.value != rhs.value { return lhs.value > rhs.value }
+            if strict || browse { return (wordRank[lhs.key]?.0 ?? 0) < (wordRank[rhs.key]?.0 ?? 0) }
+            return lhs.key < rhs.key
+        }
+        for (file, score) in ranked.prefix(limit) {
             let rank = hits.count
             let semantic = best[file]
             let keyword = wordRank[file]
             // Prefer a passage with several query terms together over a semantic hit elsewhere.
-            let useMeaning = !nearby.contains(file) && (semantic.map { $0.z >= zGate || keyword == nil } ?? false)
+            let useMeaning = !strict && !nearby.contains(file) && (semantic.map { $0.z >= zGate || keyword == nil } ?? false)
             guard var segmentID = useMeaning ? semantic.map({ rowSegment[$0.row] }) : keyword?.1.segment else { continue }
             var focus: Double?
-            if isCode {
+            if isCode && !strict && !browse {
                 // Where a name is defined is looked for in the first 10 results only: a name used all over a big repo
                 // (ggml_tensor) is in hundreds of stretches of every file that has it (2026-10-09, llama.cpp and two
                 // more repos: 560 → 100 ms a search; the others take 10–50 ms).
@@ -275,7 +343,7 @@ public final class Searcher {
                 if matchedKind != SegmentKind.name.rawValue { snippet = excerpt(text, limit: 400) }
             }
             hits.append(SearchHit(path: path, kind: kind, score: score, z: semantic?.z, cosine: semantic?.cosine,
-                                  keywordRank: keyword?.0, segment: segment, segmentID: segmentID, loc: loc,
+                                  keywordRank: browse ? nil : keyword?.0, segment: segment, segmentID: segmentID, loc: loc,
                                   locEnd: locEnd,
                                   excerpt: snippet ?? storedExcerpt, modified: modified, size: size, info: info,
                                   focus: focus))
@@ -437,11 +505,12 @@ public final class Searcher {
     }
 
     /// Whether keyword search finds `pattern` in any file.
-    private func isIndexed(_ pattern: String) throws -> Bool {
+    private func isIndexed(_ pattern: String, scope: QueryScope) throws -> Bool {
+        let segmentScope = scope.segments
         var found = false
         let join = segmentScope.isEmpty ? "" : " JOIN segments s ON s.id = fts.rowid"
         try store.db.query("SELECT 1 FROM fts\(join) WHERE fts MATCH ?\(segmentScope) LIMIT 1",
-                           [.text(pattern)] + bindings) { _ in found = true }
+                           [.text(pattern)] + scope.values) { _ in found = true }
         return found
     }
 

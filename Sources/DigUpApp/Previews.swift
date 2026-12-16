@@ -401,7 +401,7 @@ struct Passage: View {
     private var marked: AttributedString {
         let source = text ?? row.excerpt?.replacingOccurrences(of: "«", with: "").replacingOccurrences(of: "»", with: "") ?? ""
         let words = Set((row.foundWords + row.terms).filter { $0.count >= 2 })
-        let shown = SearchText.preview(source, terms: row.terms, fallbackWords: row.foundWords)
+        let shown = SearchText.preview(source, terms: row.terms, fallbackWords: row.foundWords, exact: row.exact)
         var result = AttributedString(shown)
         for word in words {
             for found in SearchText.matches(of: word, in: shown) {

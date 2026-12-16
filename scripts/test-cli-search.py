@@ -42,6 +42,15 @@ def main():
         assert [Path(hit["path"]).resolve() for hit in hits] == [target]
         assert len(run(*query, "--in", notes, "--in", other)) == 2
         assert len(run(*query)) == 2
+        def advanced(text, *args):
+            return run("search", "--keywords-only", "--json", *args, text)
+
+        filtered = advanced(f'filetype:MD in:"{notes}" "invoice"')
+        assert [Path(hit["path"]).resolve() for hit in filtered] == [target]
+        assert advanced('"invoice" filetype:pdf') == []
+        assert advanced(f'in:"{other}" "invoice"', "--in", notes) == []
+        assert advanced('"invoices"') == []
+        assert len(advanced("filetype:md")) == 2
         assert run(*query, "--in", empty) == []
         for invalid in (("--in", target), ("--in", root / "absent"), ("--in", ""), ("--inn", notes), ("-n", "-1")):
             run(*query, *invalid, fail=True)

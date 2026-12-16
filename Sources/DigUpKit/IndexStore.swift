@@ -495,6 +495,17 @@ public final class IndexStore {
         return folder.split(separator: "/").joined(separator: " ")
     }
 
+    /// Read only the path index when populating the search sidebar.
+    public func indexedExtensions() throws -> [String] {
+        var types = Set<String>()
+        try db.query("SELECT path FROM files WHERE 1\(scopeSQL)", scopeValues) { row in
+            guard let path = row.text(0) else { return }
+            let ext = (path as NSString).pathExtension.lowercased()
+            if !ext.isEmpty, !ext.contains(","), !ext.contains(where: \.isWhitespace) { types.insert(ext) }
+        }
+        return types.sorted()
+    }
+
     // MARK: Stats
 
     public struct Counts: Sendable {
