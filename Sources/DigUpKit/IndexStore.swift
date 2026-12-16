@@ -79,7 +79,10 @@ public final class IndexStore {
         if readOnly {
             try db.query("PRAGMA user_version") { row in
                 guard row.int(0) == Self.schemaVersion else {
-                    throw Database.Failure(message: "incompatible index schema \(row.int(0)), expected \(Self.schemaVersion)")
+                    let advice = row.int(0) < Self.schemaVersion
+                        ? "open the index with an up-to-date DigUp app to migrate it"
+                        : "this index was made by a newer DigUp, update the CLI"
+                    throw Database.Failure(message: "index schema \(row.int(0)), expected \(Self.schemaVersion): \(advice)")
                 }
             }
         } else {

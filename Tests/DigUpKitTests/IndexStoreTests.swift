@@ -86,20 +86,32 @@ import WinSDK
         #expect(try Searcher(store: store).search("invoice", queryVector: nil).isEmpty)
     }
 
-    @Test func searchLoadsOnlyVectorsInTheSelectedFolders() throws {
+    @Test func tinyFoldersKeepTheGlobalMeaningScaleAndFilterBeforeRanking() throws {
         let store = try IndexStore(directory: folder)
-        let vector = FakeEmbedder.vector(for: "a flower")
-        for (index, path) in ["/a/one.png", "/ab/two.png", "/b c/three.png"].enumerated() {
+        let vector = FakeEmbedder.vector(for: "flower")
+        // The strongest match outside the scope wins the tie by file ID. No file name matches the query.
+        for (index, path) in ["/ab/outside.png", "/a/one.png", "/b c/two.png"].enumerated() {
             let id = try store.insert(file(path, inode: UInt64(index + 1)))
             try store.addSegment(file: id, kind: .image, modality: .image, vector: vector)
         }
-        store.scope = ["/a", "/b c", "/a"]
-        let searcher = try Searcher(store: store, loadVectors: false)
-        store.scope = nil
-        let hits = try searcher.search("flower", queryVector: vector, zGate: -1)
-        #expect(searcher.vectorCount == 2)
-        #expect(hits.map(\.path) == ["/a/one.png", "/b c/three.png"])
-        #expect(try Searcher(store: store).vectorCount == 3)
+        for i in 0..<40 {
+            let id = try store.insert(file("/other/\(i).png", inode: UInt64(i + 4)))
+            try store.addSegment(file: id, kind: .image, modality: .image, vector: FakeEmbedder.vector(for: "\(i)"))
+        }
+        let all = try Searcher(store: store).search("flower", queryVector: vector)
+        #expect(all.first?.path == "/ab/outside.png")
+        for scope in [["/a"], ["/a", "/b c", "/a"]] {
+            let expected = all.filter { scope.contains(FolderSelection.parent($0.path)) }
+            #expect(expected.count == Set(scope).count)
+            store.scope = scope
+            let searcher = try Searcher(store: store, loadVectors: false)
+            store.scope = nil
+            let hits = try searcher.search("flower", queryVector: vector)
+            #expect(hits.map(\.path) == expected.map(\.path))
+            #expect(hits.map(\.z) == expected.map(\.z))
+            let top = try searcher.search("flower", queryVector: vector, limit: 1)
+            #expect(top.first?.path == "/a/one.png")
+        }
     }
 
     @Test func readOnlySearchCannotCreateOrChangeAnIndex() throws {

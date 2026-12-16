@@ -123,9 +123,15 @@ struct Arguments {
         guard FileManager.default.fileExists(atPath: file.path) else {
             throw CLIError("no index at \(file.path); check --index and whether this index is enabled")
         }
-        let store = try IndexStore(directory: indexFolder, file: name, readOnly: true)
-        store.scope = folders
-        return store
+        do {
+            let store = try IndexStore(directory: indexFolder, file: name, readOnly: true)
+            store.scope = folders
+            return store
+        } catch let error as Database.Failure where error.isAccessError {
+            // Do not use immutable=1 here. The app may start writing during a search.
+            throw CLIError("\(error) at \(file.path). Check read access and keep DigUp running, or refresh "
+                           + "a standalone index in a writable directory. SQLite may need -wal and -shm files.")
+        }
     }
 
     var options: IndexOptions {

@@ -208,8 +208,10 @@ digup search --code --in "$PWD" --json "retry with backoff"
 ```
 
 - Each `--in DIR` includes that folder and its descendants. Multiple folders form a union. Filtering happens
-  before candidate limits, and semantic scores use the selected vectors. Without `--in`, the full index is searched.
-- `search` and `status` open an existing database read-only. Use `--index DIR` to select another index directory.
+  before candidate limits. Semantic scoring uses the whole index for its reference scale, even in a tiny folder.
+  Only files from the selected folders can appear in results.
+- `search` and `status` open an existing database read-only. SQLite may create [WAL side files](docs/cli.md#search-the-apps-index).
+  Use `--index DIR` to select another index directory.
   `--code` selects the separate code index. These commands never add folders to the app.
 - Search JSON is a ranked array with a path, score and segment information per file. No matches yields `[]`.
   A missing folder or database returns a nonzero exit code and an error on stderr. Status JSON shows the

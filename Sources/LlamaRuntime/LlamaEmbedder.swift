@@ -55,7 +55,7 @@ public final class LlamaEmbedder: Embedder {
         var modelParams = llama_model_default_params()
         modelParams.n_gpu_layers = Self.cpuOnly ? 0 : 999
         // Zero GPU layers still initializes Metal, which may be unavailable to a sandboxed CLI.
-        // A list with only the terminator tells llama.cpp to use no offload devices.
+        // Use no offload devices for both explicit CPU queries and helpers that selected CPU via the speed test.
         var noDevice: ggml_backend_dev_t? = nil
         let loaded = withUnsafeMutablePointer(to: &noDevice) { devices in
             if Self.cpuOnly { modelParams.devices = devices }

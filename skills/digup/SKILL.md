@@ -29,4 +29,8 @@ digup search --code --in "$PWD" --json -- "retry with backoff"
 digup status --in "$HOME/Notes" --json
 ```
 
+On an index access error, check the database path and read permissions. Even read-only SQLite can need
+to create `-wal` and `-shm` files. In a sandbox, keeping DigUp running can make those files available.
+Avoid changing permissions or forcing immutable access to a live index.
+
 Check `files` and `by_kind_and_state`. Zero files means no indexed rows in scope. Pending files may have only names, partial files may lack later passages. A successful empty array does not establish absence on disk. Check the requested folder directly when appropriate. Never silently widen it. If indexing is needed, explain the gap. A search request alone does not authorize changing the user's index or app settings.

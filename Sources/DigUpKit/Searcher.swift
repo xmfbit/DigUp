@@ -30,7 +30,7 @@ public struct SearchHit: Sendable {
 /// gives an honest "nothing found". Words rescue what a vector can't hold exactly: codes, IDs and names.
 public final class Searcher {
     let store: IndexStore
-    // Keep the same folder selection for vector loading, prefix checks and ranked hits, even across reloads.
+    // Snapshot the folder selection for candidate files and keyword matching, even across reloads.
     private let fileScope: String
     private let segmentScope: String
     private let bindings: [SQLValue]
@@ -66,9 +66,8 @@ public final class Searcher {
         releaseVectors()
         try reloadFiles()
         var rows = 0
-        try store.db.query("SELECT COUNT(*) FROM segments WHERE vec IS NOT NULL\(segmentScope)", bindings) {
-            rows = Int($0.int(0))
-        }
+        // Meaning needs the full index as its reference population. A single-vector folder alone always has z = 0.
+        try store.db.query("SELECT COUNT(*) FROM segments WHERE vec IS NOT NULL") { rows = Int($0.int(0)) }
         guard let matrix = VectorStorage(rows: rows) else {
             vectorsLoaded = true   // nothing to load
             return
@@ -77,8 +76,8 @@ public final class Searcher {
         let steps = IndexOptions()
         try store.db.query("""
             SELECT s.id, s.file, s.modality, s.vec, s.kind, s.loc, f.kind, CAST(json_extract(f.info, '$.pages') AS INTEGER)
-            FROM segments s JOIN files f ON f.id = s.file WHERE s.vec IS NOT NULL\(segmentScope) ORDER BY s.id
-            """, bindings) { row in
+            FROM segments s JOIN files f ON f.id = s.file WHERE s.vec IS NOT NULL ORDER BY s.id
+            """) { row in
             guard rowFile.count < rows,
                   row.copyBlob(3, to: matrix.halves + rowFile.count * Vectors.dimension, bytes: rowBytes)
             else { return }
@@ -126,7 +125,12 @@ public final class Searcher {
         let wordWeight = wordWeight ?? (isCode ? Self.codeWordWeight : Self.wordWeight)
         if queryVector != nil, !vectorsLoaded { try reload() }
         let fileKind = self.fileKind
-        let allowed = { (file: Int64) -> Bool in kinds == nil || fileKind[file].map { kinds!.contains($0) } ?? false }
+        let unrestricted = fileScope.isEmpty && kinds == nil
+        let allowed = { (file: Int64) -> Bool in
+            if unrestricted { return true }
+            guard let kind = fileKind[file] else { return false }   // reloadFiles includes only in-scope IDs
+            return kinds?.contains(kind) ?? true
+        }
 
         // Meaning: score every vector on this query's scale (`meaning`), keep each file's best segment.
         var best: [Int64: (z: Double, cosine: Double, row: Int)] = [:]

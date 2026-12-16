@@ -6,6 +6,14 @@ name=digup-cli-macos-arm64
 out="$PWD/build.noindex/cli"
 mkdir -p "$out"
 stage=$(mktemp -d "$out/stage.XXXXXXXX")
+cleanup_stage() {
+  local resolved
+  resolved=$(cd "$stage" && pwd -P) || return
+  [[ -n "$resolved" && "$resolved" == "$(cd "$out" && pwd -P)"/stage.* && ! -L "$stage" ]] || return 1
+  echo "Removing temporary package directory $resolved"
+  rm -rf -- "$resolved"
+}
+trap cleanup_stage EXIT
 bundle="$stage/$name"
 mkdir -p "$bundle/skills"
 install -m 755 .build/release/digup "$bundle/digup"
@@ -17,6 +25,7 @@ cp skills/digup/agents/openai.yaml "$bundle/skills/digup/agents/"
 git rev-parse HEAD > "$bundle/COMMIT"
 
 [[ "$(lipo -archs "$bundle/digup")" == arm64 ]]
+[[ "$(otool -l "$bundle/digup" | awk '$1 == "minos" {print $2}')" == 14.0 ]]
 codesign --verify --strict "$bundle/digup"
 # Fail on non-system dependencies, such as Homebrew or build-tree dylibs.
 otool -L "$bundle/digup" | awk 'NR > 1 && $1 !~ /^\/(System\/Library|usr\/lib)\// { print; bad=1 } END { exit bad }'

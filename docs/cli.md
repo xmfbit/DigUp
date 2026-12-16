@@ -2,7 +2,9 @@
 
 Requires macOS 14 or later on an Apple Silicon Mac. Includes the standalone CLI and an optional Codex skill.
 No Xcode or Swift installation is needed. The executable is ad-hoc signed and has not been notarized by Apple.
-macOS may ask you to approve it. Only run a download you trust.
+If macOS blocks the first launch because it cannot verify the developer, verify the checksum and source.
+For a download you trust, open **System Settings → Privacy & Security → Open Anyway** after the blocked attempt.
+See [Apple’s guidance](https://support.apple.com/en-us/102445).
 
 ### Install
 
@@ -35,6 +37,11 @@ Use `--code` for the separate code index and `--keywords-only` to skip model loa
 digup status --in "$HOME/Documents" --json
 digup search --in "$HOME/Documents" --kind doc,pdf -n 5 --json -- "travel reimbursement"
 ```
+
+The database connection is read-only, but [SQLite](https://www.sqlite.org/wal.html#read_only_databases)
+can create `-wal` and `-shm` files beside the database. If SQLite cannot open the index after the app quits, reopen DigUp
+and keep it running while searching. Some macOS versions require the files to exist even in a writable
+directory. For a standalone index, refresh it in a writable directory with the original indexing command.
 
 ### First use without the app
 
