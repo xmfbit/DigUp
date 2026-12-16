@@ -2,6 +2,9 @@
 
 <h1 align="center">DigUp</h1>
 
+**Looking for the standalone CLI?** [Download the Apple Silicon build](https://github.com/xmfbit/DigUp/releases)
+and follow the [CLI installation guide](docs/cli.md). The app downloads below are upstream releases.
+
 <p align="center"><b>Describe it. Dig it up.</b><br>
 Search the files on your computer by what's in them, with Google DeepMind's
 <a href="https://huggingface.co/google/embeddinggemma-2">EmbeddingGemma 2</a>.</p>
@@ -212,6 +215,21 @@ digup search --code --in "$PWD" --json "retry with backoff"
   A missing folder or database returns a nonzero exit code and an error on stderr. Status JSON shows the
   total file count and states by kind. Files marked `pending` may still be searchable only by name.
 - `--keywords-only` skips the embedding model. For hybrid search without GPU access, set `DIGUP_DEVICE=cpu`.
+
+### Publishing CLI builds
+
+The [CLI release workflow](.github/workflows/cli-release.yml) tests the Swift package, checks the macOS arm64
+binary and runs folder searches with the extracted archive. Branch builds produce Actions artifacts only.
+Push a new tag from a tested commit containing the workflow to publish the archive and `SHA256SUMS`.
+For example, with your fork configured as the `fork` remote, the next preview could be published with
+
+```sh
+git tag -a cli-v0.1.0-rc.2 -m "DigUp CLI 0.1.0-rc.2"
+git push fork refs/tags/cli-v0.1.0-rc.2
+```
+
+Tags ending in `-alpha.N`, `-beta.N` or `-rc.N` create prereleases. A plain `cli-vX.Y.Z` creates a stable
+release. Choose a fresh version for each release. The publish job uses the repository's GitHub token.
 
 ## Build from source
 
