@@ -65,6 +65,56 @@ import WinSDK
         #expect(try store.pendingCount() == 2)
     }
 
+    @Test func searchScopesKeywordsBeforeTheCandidateLimitAndPrefixCheck() throws {
+        let store = try IndexStore(directory: folder)
+        let outside = try store.insert(file("/notes-old/token.png", inode: 1))
+        let inside = try store.insert(file("/notes/deep/diagram.png", inode: 2))
+        try store.db.transaction {
+            for _ in 0..<1001 {
+                try store.addSegment(file: outside, kind: .ocr, modality: .text, text: "invoice")
+            }
+            try store.addSegment(file: inside, kind: .ocr, modality: .text, text: "a long invoice with tokenization")
+        }
+        store.scope = ["/notes/"]
+        let searcher = try Searcher(store: store, loadVectors: false)
+        for word in ["invoice", "token"] {
+            let hits = try searcher.search(word, queryVector: nil, limit: 1)
+            #expect(hits.map(\.path) == ["/notes/deep/diagram.png"])
+        }
+        #expect(try searcher.search("invoice", queryVector: nil, kinds: [.doc]).isEmpty)
+        store.scope = []
+        #expect(try Searcher(store: store).search("invoice", queryVector: nil).isEmpty)
+    }
+
+    @Test func searchLoadsOnlyVectorsInTheSelectedFolders() throws {
+        let store = try IndexStore(directory: folder)
+        let vector = FakeEmbedder.vector(for: "a flower")
+        for (index, path) in ["/a/one.png", "/ab/two.png", "/b c/three.png"].enumerated() {
+            let id = try store.insert(file(path, inode: UInt64(index + 1)))
+            try store.addSegment(file: id, kind: .image, modality: .image, vector: vector)
+        }
+        store.scope = ["/a", "/b c", "/a"]
+        let searcher = try Searcher(store: store, loadVectors: false)
+        store.scope = nil
+        let hits = try searcher.search("flower", queryVector: vector, zGate: -1)
+        #expect(searcher.vectorCount == 2)
+        #expect(hits.map(\.path) == ["/a/one.png", "/b c/three.png"])
+        #expect(try Searcher(store: store).vectorCount == 3)
+    }
+
+    @Test func readOnlySearchCannotCreateOrChangeAnIndex() throws {
+        #expect(throws: Database.Failure.self) { try IndexStore(directory: folder, readOnly: true) }
+        let writer = try IndexStore(directory: folder, file: IndexStore.codeFile)
+        try writer.insert(file("/project/searchWidget.swift", inode: 1))
+        try writer.insert(file("/project-old/searchWidget.swift", inode: 2))
+        let reader = try IndexStore(directory: folder, file: IndexStore.codeFile, readOnly: true)
+        reader.scope = ["/project"]
+        #expect(throws: Database.Failure.self) { try reader.setMeta("test", "no") }
+        let hits = try Searcher(store: reader).search("searchWidget", queryVector: nil)
+        #expect(hits.map(\.path) == ["/project/searchWidget.swift"])
+        #expect(try reader.counts().byKindAndState["image"]?["pending"] == 1)
+    }
+
     @Test func aFileTheHelperStoppedOnIsNotReadAgain() throws {
         let store = try IndexStore(directory: folder)
         try store.insert(file("/a/stuck.pdf", inode: 1))

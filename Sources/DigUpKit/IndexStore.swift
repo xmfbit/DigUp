@@ -42,8 +42,11 @@ public final class IndexStore {
             scopeValues = ranges.flatMap { [SQLValue.text($0.from), .text($0.to)] }
         }
     }
-    private var scopeSQL = ""
-    private var scopeValues: [SQLValue] = []
+    private(set) var scopeSQL = ""
+    private(set) var scopeValues: [SQLValue] = []
+    var segmentScopeSQL: String {
+        scope == nil ? "" : " AND file IN (SELECT id FROM files WHERE 1\(scopeSQL))"
+    }
 
     /// The ranges of the UNIQUE path index that hold the files under `folder`. Paths are stored as a walk reports them,
     /// which isn't always how the folder is spelled here: `standardizedFileURL` says /var where the walk says
@@ -68,12 +71,20 @@ public final class IndexStore {
 
     public let file: URL
 
-    public init(directory: URL, file name: String = IndexStore.mainFile) throws {
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    public init(directory: URL, file name: String = IndexStore.mainFile, readOnly: Bool = false) throws {
+        if !readOnly { try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true) }
         self.directory = directory
         file = directory.appendingPathComponent(name)
-        db = try Database(path: file.path)
-        try migrate()
+        db = try Database(path: file.path, readOnly: readOnly)
+        if readOnly {
+            try db.query("PRAGMA user_version") { row in
+                guard row.int(0) == Self.schemaVersion else {
+                    throw Database.Failure(message: "incompatible index schema \(row.int(0)), expected \(Self.schemaVersion)")
+                }
+            }
+        } else {
+            try migrate()
+        }
     }
 
     /// Bytes on disk: the database and its write-ahead log.
@@ -498,8 +509,7 @@ public final class IndexStore {
             counts.byKindAndState[$0.text(0) ?? "?", default: [:]][$0.text(1) ?? "?"] = Int($0.int(2))
         }
         (counts.unfinished, counts.left) = try unfinishedCount()
-        let inScope = scope == nil ? "" : " AND file IN (SELECT id FROM files WHERE 1\(scopeSQL))"
-        try db.query("SELECT COUNT(*), COUNT(vec) FROM segments WHERE kind != 'name'\(inScope)", scopeValues) {
+        try db.query("SELECT COUNT(*), COUNT(vec) FROM segments WHERE kind != 'name'\(segmentScopeSQL)", scopeValues) {
             counts.segments = Int($0.int(0))
             counts.vectors = Int($0.int(1))
         }

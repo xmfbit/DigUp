@@ -54,7 +54,14 @@ public final class LlamaEmbedder: Embedder {
         }
         var modelParams = llama_model_default_params()
         modelParams.n_gpu_layers = Self.cpuOnly ? 0 : 999
-        guard let model = llama_model_load_from_file(models.text.path, modelParams) else {
+        // Zero GPU layers still initializes Metal, which may be unavailable to a sandboxed CLI.
+        // A list with only the terminator tells llama.cpp to use no offload devices.
+        var noDevice: ggml_backend_dev_t? = nil
+        let loaded = withUnsafeMutablePointer(to: &noDevice) { devices in
+            if Self.cpuOnly { modelParams.devices = devices }
+            return llama_model_load_from_file(models.text.path, modelParams)
+        }
+        guard let model = loaded else {
             throw WorkerError.failed("can't load \(models.text.path)")
         }
         // One input must fit one micro-batch: 2048 tokens (the reference's cut), which also holds a 1120-token image or

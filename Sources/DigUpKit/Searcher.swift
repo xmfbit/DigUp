@@ -30,6 +30,10 @@ public struct SearchHit: Sendable {
 /// gives an honest "nothing found". Words rescue what a vector can't hold exactly: codes, IDs and names.
 public final class Searcher {
     let store: IndexStore
+    // Keep the same folder selection for vector loading, prefix checks and ranked hits, even across reloads.
+    private let fileScope: String
+    private let segmentScope: String
+    private let bindings: [SQLValue]
     private var matrix: VectorStorage?   // rows × 768 float16, row-major
     private var rowFile: [Int64] = []
     private var rowSegment: [Int64] = []
@@ -51,6 +55,9 @@ public final class Searcher {
     /// uses that to stay small while idle: 20k vectors are ~30 MB.
     public init(store: IndexStore, loadVectors: Bool = true) throws {
         self.store = store
+        fileScope = store.scopeSQL
+        segmentScope = store.segmentScopeSQL
+        bindings = store.scopeValues
         if loadVectors { try reload() } else { try reloadFiles() }
     }
 
@@ -59,7 +66,9 @@ public final class Searcher {
         releaseVectors()
         try reloadFiles()
         var rows = 0
-        try store.db.query("SELECT COUNT(*) FROM segments WHERE vec IS NOT NULL") { rows = Int($0.int(0)) }
+        try store.db.query("SELECT COUNT(*) FROM segments WHERE vec IS NOT NULL\(segmentScope)", bindings) {
+            rows = Int($0.int(0))
+        }
         guard let matrix = VectorStorage(rows: rows) else {
             vectorsLoaded = true   // nothing to load
             return
@@ -68,8 +77,8 @@ public final class Searcher {
         let steps = IndexOptions()
         try store.db.query("""
             SELECT s.id, s.file, s.modality, s.vec, s.kind, s.loc, f.kind, CAST(json_extract(f.info, '$.pages') AS INTEGER)
-            FROM segments s JOIN files f ON f.id = s.file WHERE s.vec IS NOT NULL ORDER BY s.id
-            """) { row in
+            FROM segments s JOIN files f ON f.id = s.file WHERE s.vec IS NOT NULL\(segmentScope) ORDER BY s.id
+            """, bindings) { row in
             guard rowFile.count < rows,
                   row.copyBlob(3, to: matrix.halves + rowFile.count * Vectors.dimension, bytes: rowBytes)
             else { return }
@@ -99,7 +108,7 @@ public final class Searcher {
 
     private func reloadFiles() throws {
         fileKind.removeAll(keepingCapacity: true)
-        try store.db.query("SELECT id, kind FROM files") { row in
+        try store.db.query("SELECT id, kind FROM files WHERE 1\(fileScope)", bindings) { row in
             fileKind[row.int(0)] = FileKind(rawValue: row.text(1) ?? "")
         }
         vectorSource = try store.meta("vector_source")
@@ -152,8 +161,8 @@ public final class Searcher {
             try store.db.query("""
                 SELECT s.file, s.id, snippet(fts, 1, '«', '»', '…', 12), fts.original FROM fts
                 JOIN segments s ON s.id = fts.rowid
-                WHERE fts MATCH ? ORDER BY bm25(fts, 3.0, 1.0) LIMIT 1000
-                """, [.text(patterns.joined(separator: " OR "))]) { row in
+                WHERE fts MATCH ?\(segmentScope) ORDER BY bm25(fts, 3.0, 1.0) LIMIT 1000
+                """, [.text(patterns.joined(separator: " OR "))] + bindings) { row in
                 let file = row.int(0)
                 guard words.count < 100, allowed(file), seen.insert(file).inserted else { return }
                 // Text that normalizing changed is quoted as it's written (with its hamza, harakat, joiners).
@@ -402,7 +411,9 @@ public final class Searcher {
     /// Whether keyword search finds `pattern` in any file.
     private func isIndexed(_ pattern: String) throws -> Bool {
         var found = false
-        try store.db.query("SELECT 1 FROM fts WHERE fts MATCH ? LIMIT 1", [.text(pattern)]) { _ in found = true }
+        let join = segmentScope.isEmpty ? "" : " JOIN segments s ON s.id = fts.rowid"
+        try store.db.query("SELECT 1 FROM fts\(join) WHERE fts MATCH ?\(segmentScope) LIMIT 1",
+                           [.text(pattern)] + bindings) { _ in found = true }
         return found
     }
 
