@@ -60,9 +60,12 @@ public enum SearchText {
     /// starts ("কুমির" marks all of "কুমিরের"). For marking matches on what's shown (it never splits a letter from its
     /// vowel sign).
     public static func matches(of word: String, in text: String) -> [Range<String.Index>] {
+        matches(of: word, in: text, folded: Folded(text))
+    }
+
+    private static func matches(of word: String, in text: String, folded: Folded) -> [Range<String.Index>] {
         let needle = normalized(word).lowercased()
         guard !needle.isEmpty else { return [] }
-        let folded = Folded(text)
         let haystack = folded.text as NSString
         let prefix = inflects(word)
         var found: [Range<String.Index>] = []
@@ -87,20 +90,105 @@ public enum SearchText {
         return found
     }
 
-    /// One line from `text` around the first of `terms` it has, the terms marked « » as SQLite's snippet() marks them:
-    /// the excerpt of a keyword match, from the text as it's written. Nil when none of the terms is in it.
-    public static func snippet(_ text: String, terms: [String], words: Int = 12) -> String? {
-        let marks = terms.flatMap { matches(of: $0, in: text) }.sorted { $0.lowerBound < $1.lowerBound }
-        guard let first = marks.first else { return nil }
-        // About `words` words, starting a few before the first match.
-        var start = first.lowerBound, before = 0
-        while start > text.startIndex, before < words / 3 {
-            start = text.index(before: start)
-            if text[start].isWhitespace, start < first.lowerBound, !text[text.index(after: start)].isWhitespace {
-                before += 1
+    /// Pick the same passage for the result excerpt and the document preview. Keep query order:
+    /// an exact phrase wins even if a single common word occurs much earlier in the same chunk.
+    struct Passage {
+        let marks: [Range<String.Index>]
+        let focus: Range<String.Index>
+        let count: Int
+        let phrase: Bool
+
+        init?(_ text: String, terms: [String]) {
+            guard !terms.isEmpty else { return nil }
+            let folded = Folded(text)
+            let hits = terms.enumerated().flatMap { index, term in
+                matches(of: term, in: text, folded: folded).map { (term: index, range: $0) }
+            }.sorted { $0.range.lowerBound < $1.range.lowerBound }
+            guard let first = hits.first else { return nil }
+            marks = hits.map { $0.range }
+
+            // Track the shortest window covering the most distinct query words within 90 characters.
+            // Repeating "agent" many times must never count like matching three different words.
+            var best = first.range, most = 1, width = Int.max
+            var left = 0, frequencies: [Int: Int] = [:], ordered = 0
+            for (right, hit) in hits.enumerated() {
+                if hit.term == 0 {
+                    ordered = 1
+                } else if hit.term == ordered, ordered > 0,
+                          hits[right - 1].range.upperBound <= hit.range.lowerBound,
+                          text[hits[right - 1].range.upperBound..<hit.range.lowerBound].allSatisfy({ $0.isWhitespace }) {
+                    ordered += 1
+                } else {
+                    ordered = 0
+                }
+                if terms.count > 1, ordered == terms.count {
+                    focus = hits[right + 1 - ordered].range.lowerBound..<hit.range.upperBound
+                    count = ordered
+                    phrase = true
+                    return
+                }
+
+                frequencies[hit.term, default: 0] += 1
+                while left < right {
+                    let head = hits[left]
+                    if frequencies[head.term] == 1,
+                       text.distance(from: head.range.lowerBound, to: hit.range.upperBound) <= 90 { break }
+                    frequencies[head.term, default: 0] -= 1
+                    if frequencies[head.term] == 0 { frequencies.removeValue(forKey: head.term) }
+                    left += 1
+                }
+                guard frequencies.count > 1 else { continue }
+                let range = hits[left].range.lowerBound..<hit.range.upperBound
+                let span = text.distance(from: range.lowerBound, to: range.upperBound)
+                if frequencies.count > most || (frequencies.count == most && span < width) {
+                    best = range
+                    most = frequencies.count
+                    width = span
+                }
             }
+            focus = best
+            count = most
+            phrase = false
         }
-        if start > text.startIndex || text[start].isWhitespace { start = text.index(after: start) }
+
+        /// Keep the phrase's own clause in view instead of leading with a different match.
+        func contextStart(in text: String, limit: Int) -> String.Index {
+            let anchor = focus.lowerBound
+            let start = text.index(anchor, offsetBy: -limit, limitedBy: text.startIndex) ?? text.startIndex
+            guard let boundary = text[start..<anchor].lastIndex(where: {
+                $0.isNewline || (phrase && "。！？；，".contains($0))
+            }) else { return start }
+            return text.index(after: boundary)
+        }
+    }
+
+    public static func preview(_ text: String, terms: [String], fallbackWords: [String]) -> String {
+        let passage = Passage(text, terms: terms) ?? Passage(text, terms: fallbackWords)
+        let anchor = passage?.focus.lowerBound ?? text.startIndex
+        var start = passage?.contextStart(in: text, limit: 48) ?? text.startIndex
+        if start > text.startIndex, text.distance(from: start, to: anchor) == 48,
+           let space = text[start..<anchor].firstIndex(where: { $0.isWhitespace }) {
+            start = text.index(after: space)
+        }
+        let window = text[start...].prefix(900)
+        return (start > text.startIndex ? "…" : "") + window + (window.endIndex < text.endIndex ? "…" : "")
+    }
+
+    /// Quote the matched words as written, even when normalization changed their spelling.
+    public static func snippet(_ text: String, terms: [String], words: Int = 12) -> String? {
+        Passage(text, terms: terms).map { snippet(text, passage: $0, words: words) }
+    }
+
+    static func snippet(_ text: String, passage: Passage, words: Int = 12) -> String {
+        let first = passage.focus, marks = passage.marks
+        // Limit leading context even in scripts without spaces so the match fits in three lines.
+        let earliest = passage.contextStart(in: text, limit: 32)
+        var start = first.lowerBound, before = 0
+        while start > earliest, before < words / 3 {
+            start = text.index(before: start)
+            if text[start].isWhitespace, !text[text.index(after: start)].isWhitespace { before += 1 }
+        }
+        if text[start].isWhitespace { start = text.index(after: start) }
         var end = first.upperBound, after = 0
         while end < text.endIndex, after < words - before {
             if text[end].isWhitespace { after += 1 }
@@ -130,6 +218,13 @@ public enum SearchText {
 
         init(_ source: String) {
             self.source = source
+            // Most indexed text is already normalized. NSString can match it directly without
+            // building a per-character map, including for case and accent differences.
+            if normalized(source).utf8.elementsEqual(source.utf8) {
+                self.text = source
+                self.origin = []
+                return
+            }
             var text = "", origin: [String.Index] = []
             var index = source.startIndex
             for character in source {
@@ -144,6 +239,7 @@ public enum SearchText {
 
         /// The characters of the source that `range` (in `text`) came from.
         func original(_ range: NSRange) -> Range<String.Index>? {
+            if origin.isEmpty { return Range(range, in: source) }
             guard range.length > 0, range.upperBound <= origin.count else { return nil }
             let first = origin[range.location], last = origin[range.upperBound - 1]
             return first..<source.index(after: last)

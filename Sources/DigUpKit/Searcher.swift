@@ -160,19 +160,40 @@ public final class Searcher {
                 if try !isIndexed(patterns[index]) { patterns[index] += "*" }
             }
         }
+        let multiWord = !isCode && terms.count > 1
+        var phrases = Set<Int64>(), nearby = Set<Int64>()
         if !patterns.isEmpty {
             var seen = Set<Int64>()
-            try store.db.query("""
-                SELECT s.file, s.id, snippet(fts, 1, '«', '»', '…', 12), fts.original FROM fts
-                JOIN segments s ON s.id = fts.rowid
-                WHERE fts MATCH ?\(segmentScope) ORDER BY bm25(fts, 3.0, 1.0) LIMIT 1000
-                """, [.text(patterns.joined(separator: " OR "))] + bindings) { row in
-                let file = row.int(0)
-                guard words.count < 100, allowed(file), seen.insert(file).inserted else { return }
-                // Text that normalizing changed is quoted as it's written (with its hamza, harakat, joiners).
-                let snippet = row.text(3).flatMap { SearchText.snippet($0, terms: terms) } ?? row.text(2)
-                words.append((file, row.int(1), snippet))
+            // Retrieve phrases before the OR limit: a long document containing the phrase can
+            // otherwise lose its place to hundreds of short segments repeating a common word.
+            func collect(_ pattern: String, phrase: Bool) throws {
+                let content = phrase ? " AND s.kind != 'name'" : ""
+                try store.db.query("""
+                    SELECT s.file, s.id, snippet(fts, 1, '«', '»', '…', 12), fts.original,
+                           CASE WHEN s.kind != 'name' THEN fts.body END FROM fts
+                    JOIN segments s ON s.id = fts.rowid
+                    WHERE fts MATCH ?\(segmentScope)\(content) ORDER BY bm25(fts, 3.0, 1.0) LIMIT 1000
+                    """, [.text(pattern)] + bindings) { row in
+                    let file = row.int(0)
+                    guard words.count < 100, allowed(file), !seen.contains(file) else { return }
+                    let original = row.text(3)
+                    let body = original ?? (multiWord ? row.text(4) : nil)
+                    let passage = body.flatMap { SearchText.Passage($0, terms: terms) }
+                    // FTS phrases also match stemmed forms. Only reward the actual sequence of words.
+                    if phrase && passage?.phrase != true { return }
+                    if phrase { phrases.insert(file) }
+                    if multiWord, (passage?.count ?? 0) >= 2 { nearby.insert(file) }
+                    // Keep FTS's stem and prefix highlights when there is no literal match.
+                    var snippet = row.text(2)
+                    if let body, let passage, original != nil || passage.count >= 2 {
+                        snippet = SearchText.snippet(body, passage: passage)
+                    }
+                    seen.insert(file)
+                    words.append((file, row.int(1), snippet))
+                }
             }
+            if multiWord { try collect("body : \"\(terms.joined(separator: " "))\"", phrase: true) }
+            try collect(patterns.joined(separator: " OR "), phrase: false)
             if !words.isEmpty {
                 let files = words.map { String($0.file) }.joined(separator: ",")
                 for pattern in patterns {
@@ -196,6 +217,9 @@ public final class Searcher {
         var scored: [Int64: Double] = [:]
         for file in candidates {
             var score = meaningWeight * max(best[file]?.z ?? 0, 0) + wordsWeight * pow(coverage[file] ?? 0, 1.5)
+            // An ordered phrase in the body earns another full word match. Scattered words
+            // still contribute coverage but no longer tie an exact technical name.
+            if phrases.contains(file) { score += wordWeight }
             if let kind = fileKind[file], hinted.contains(kind) { score += 1 }
             scored[file] = score
         }
@@ -208,8 +232,8 @@ public final class Searcher {
             let rank = hits.count
             let semantic = best[file]
             let keyword = wordRank[file]
-            // Point at the best meaning segment if it stands out; else at the segment the words matched.
-            let useMeaning = semantic.map { $0.z >= zGate || keyword == nil } ?? false
+            // Prefer a passage with several query terms together over a semantic hit elsewhere.
+            let useMeaning = !nearby.contains(file) && (semantic.map { $0.z >= zGate || keyword == nil } ?? false)
             guard var segmentID = useMeaning ? semantic.map({ rowSegment[$0.row] }) : keyword?.1.segment else { continue }
             var focus: Double?
             if isCode {

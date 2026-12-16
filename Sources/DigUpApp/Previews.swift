@@ -397,20 +397,12 @@ struct Passage: View {
         return "Part \(part) of \(parts)"
     }
 
-    /// Up to ~900 characters from just before the first marked word, the words marked like a search in Preview.
+    /// Up to ~900 characters around the best passage, the words marked like a search in Preview.
     private var marked: AttributedString {
         let source = text ?? row.excerpt?.replacingOccurrences(of: "«", with: "").replacingOccurrences(of: "»", with: "") ?? ""
         let words = Set((row.foundWords + row.terms).filter { $0.count >= 2 })
-        let first = words.compactMap { SearchText.matches(of: $0, in: source).first?.lowerBound }.min()
-        var start = source.startIndex
-        if let first, source.distance(from: source.startIndex, to: first) > 200 {
-            start = source.index(first, offsetBy: -160)
-            while start < first, !source[start].isWhitespace { start = source.index(after: start) }
-        }
-        let window = String(source[start...].prefix(900))
-        let lead = start > source.startIndex ? "…" : ""
-        var result = AttributedString(lead + window + (source.distance(from: start, to: source.endIndex) > 900 ? "…" : ""))
-        let shown = String(result.characters)
+        let shown = SearchText.preview(source, terms: row.terms, fallbackWords: row.foundWords)
+        var result = AttributedString(shown)
         for word in words {
             for found in SearchText.matches(of: word, in: shown) {
                 guard let range = Range(found, in: result) else { continue }
