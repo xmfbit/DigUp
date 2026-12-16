@@ -27,6 +27,10 @@ final class SearchWindowController: NSObject, NSWindowDelegate {
             search.filter = kind
             search.query = query
         }
+        if !AppController.offscreen {
+            if NSApp.isHidden { NSApp.unhide(nil) }
+            if window.isMiniaturized { window.deminiaturize(nil) }
+        }
         app.present(window)
         if !AppController.offscreen { window.makeFirstResponder(search.field) }
         installKeyMonitor()
@@ -47,6 +51,7 @@ final class SearchWindowController: NSObject, NSWindowDelegate {
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
         window.title = "DigUp"
+        window.collectionBehavior.insert(.moveToActiveSpace)
         window.minSize = NSSize(width: 820, height: 520)
         window.isReleasedWhenClosed = false
         window.delegate = self
@@ -213,6 +218,15 @@ final class SearchModel {
     var selection: String?
     var showWeaker = false
     var showsPreview = true
+    var showsFilters = false
+    var parsed: SearchQuery { SearchQuery(CodeQuery.text(of: query) ?? query) }
+
+    func setFilters(types: [String], folders: [String]) {
+        let prefix = CodeQuery.text(of: query) == nil ? "" : "code: "
+        query = prefix + parsed.replacingFilters(extensions: types, folders: folders)
+        editing()
+    }
+
     /// You moved the selection with the arrow keys since the last edit: Space and ← → act on results then.
     private(set) var navigated = false
     /// The grid's columns right now (↑ ↓ move by a row).
@@ -271,6 +285,7 @@ final class SearchModel {
         let typed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let code = isCode
         let text = CodeQuery.text(of: typed) ?? typed
+        let plain = SearchQuery(text).text
         codePhase = nil
         guard !typed.isEmpty else {
             results = .empty
@@ -285,13 +300,15 @@ final class SearchModel {
             codePhase = engine.hasCode ? .codeHint : .codeOff
             return
         }
-        engine.prewarm()
-        engine.embedAhead(text, code: code)
+        if !plain.isEmpty {
+            engine.prewarm()
+            engine.embedAhead(plain, code: code)
+        }
         let filter = self.filter
         let showAt = ContinuousClock.now + SearchPanelController.typingPause
         if code {
             task = Task {
-                let vector = await engine.embedQuery(text, code: true)
+                let vector = plain.isEmpty ? nil : await engine.embedQuery(plain, code: true)
                 guard !Task.isCancelled, current == generation else { return }
                 let hits = await engine.search(text, vector: vector, prefixLast: false, limit: 120, code: true)
                 try? await Task.sleep(until: showAt, tolerance: .milliseconds(1), clock: .continuous)
@@ -306,7 +323,7 @@ final class SearchModel {
             return
         }
         task = Task {
-            let vector = await engine.embedQuery(text)
+            let vector = plain.isEmpty ? nil : await engine.embedQuery(plain)
             guard !Task.isCancelled, current == generation else { return }
             let all = await engine.search(text, vector: vector, prefixLast: false, limit: 120)
             let shown = filter == nil ? all : await engine.search(text, vector: vector, prefixLast: false,
@@ -339,6 +356,10 @@ struct SearchWindowView: View {
             header
             Divider()
             HStack(spacing: 0) {
+                if search.showsFilters {
+                    SearchFilters(search: search, app: app)
+                    Divider()
+                }
                 content
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 if search.showsPreview, let row = search.selectedRow, search.hasResults {
@@ -391,6 +412,18 @@ struct SearchWindowView: View {
                     .strokeBorder(Color.accentColor.opacity(fieldFocused ? 0.6 : 0), lineWidth: 2))
                 .animation(.easeOut(duration: 0.15), value: fieldFocused)
                 Button {
+                    search.showsFilters.toggle()
+                } label: {
+                    Image(systemName: search.parsed.hasFilters ? "line.3.horizontal.decrease.circle.fill"
+                                                              : "line.3.horizontal.decrease.circle")
+                        .font(.system(size: 17))
+                        .foregroundStyle(search.showsFilters || search.parsed.hasFilters ? Color.accentColor : .secondary)
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut("f", modifiers: [.command, .shift])
+                .accessibilityLabel("Advanced Search")
+                .help("Advanced Search (⇧⌘F)")
+                Button {
                     search.showsPreview.toggle()
                 } label: {
                     Image(systemName: "sidebar.right")
@@ -442,7 +475,9 @@ struct SearchWindowView: View {
         } else if search.results.isEmpty {
             EmptyState(symbol: search.isCode ? FileKind.code.symbol : "magnifyingglass",
                        title: "No good matches for “\(search.query.trimmingCharacters(in: .whitespaces))”",
-                       message: search.isCode ? "Try saying what the code does, or a name that's in it."
+                       message: search.parsed.hasFilters || !search.parsed.phrases.isEmpty
+                           ? "Check the folder is indexed, or try removing a filter or quotation marks."
+                           : search.isCode ? "Try saying what the code does, or a name that's in it."
                            : "Try describing what's in it: what you'd see or hear, or words you remember.")
         } else if search.isCode {
             CodeResultsList(search: search)

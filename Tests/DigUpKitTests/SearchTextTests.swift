@@ -3,6 +3,29 @@ import Testing
 @testable import DigUpKit
 
 @Suite struct SearchTextTests {
+    @Test func phraseBeatsAnEarlierCommonWordInBothViews() throws {
+        let terms = ["quantization", "design", "agent"]
+        let text = "MIT AI Agent\n" + String(repeating: "无关内容", count: 300)
+            + " Kernel Design Agent 之后，我们发布 **QDA（Quantization Design Agent，量化设计 Agent）**。"
+        let snippet = try #require(SearchText.snippet(text, terms: terms))
+        #expect(snippet.contains("QDA（«Quantization» «Design» «Agent»，"))
+        let preview = SearchText.preview(text, terms: terms, fallbackWords: ["Agent", "Design", "Quantization"])
+        #expect(preview.prefix(90).contains("QDA（Quantization Design Agent"))
+        #expect(!preview.contains("MIT"))
+    }
+
+    @Test func nearbyDistinctTermsBeatRepetitionAndPreferTheTightestGroup() throws {
+        let terms = ["quantization", "design", "agent"]
+        let text = String(repeating: "agent ", count: 50) + "earlier design for a new agent "
+            + String(repeating: "other ", count: 30) + "Agent design"
+        let snippet = try #require(SearchText.snippet(text, terms: terms))
+        #expect(snippet.hasSuffix("«Agent» «design»"))
+        #expect(SearchText.preview(text, terms: terms, fallbackWords: []).prefix(70).contains("Agent design"))
+        #expect(SearchText.Passage("agent design quantization", terms: terms)?.phrase == false)
+        #expect(SearchText.Passage("Quantization\nDesign  Agent", terms: terms)?.phrase == true)
+        #expect(SearchText.Passage("agent agent", terms: terms)?.count == 1)
+    }
+
     @Test func stubsHaveWordsButNoProse() {
         for stub in ["DEBUG=true", "root = true", "#separator:pipe", "id,name,value", "User-agent: *", "# Ignore logs\n*.log"] {
             #expect(SearchText.hasWords(stub), "\(stub)")

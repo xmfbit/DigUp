@@ -33,6 +33,10 @@ let usage = """
       digup download-model [--to DIR]         the model files, from the Hugging Face cache or downloaded with
                                               resume, checked (JSON lines: see DownloadModel)
 
+    Search examples:
+      digup search 'training filetype:pdf,md in:~/Downloads'
+      digup search '"quantization design agent"'    keep the inner quotes to require the exact phrase
+
     Options:
       --index DIR          index folder (default: DigUp's Application Support folder; see `digup status`)
       --in DIR             search or count indexed files under DIR, including subfolders (repeat for a union)
@@ -400,10 +404,11 @@ func search(_ args: Arguments) throws {
     guard let limit = Int(args.values["-n"] ?? "10"), limit > 0 else { throw CLIError("-n needs a positive integer") }
     let kinds = try args.kinds()
     let store = try args.reader(code: code)
-    let wordsOnly = args.flags.contains("--keywords-only")
+    let plain = SearchQuery(query).text
+    let wordsOnly = args.flags.contains("--keywords-only") || plain.isEmpty
     let searcher = try Searcher(store: store, loadVectors: !wordsOnly)
     let started = Date()
-    let vector = try queryVectors([query], log: nil, searcher: searcher,
+    let vector = try queryVectors([plain], log: nil, searcher: searcher,
                                   prompt: code ? Prompts.codeQuery : Prompts.query)?.first
     let encoded = Date()
     let hits = try searcher.search(query, queryVector: vector, kinds: kinds, limit: limit,
@@ -421,7 +426,7 @@ func search(_ args: Arguments) throws {
             .compactMap { $0 }.joined(separator: ", ")
         let place = location(hit)
         print("\(lpad("\(rank + 1)", 2)). \(pad(hit.kind.rawValue, 10)) \((hit.path as NSString).lastPathComponent)"
-              + (place.isEmpty ? "" : "  [\(place)]") + "   (\(why))")
+              + (place.isEmpty ? "" : "  [\(place)]") + (why.isEmpty ? "" : "   (\(why))"))
         print("      \(tilde((hit.path as NSString).deletingLastPathComponent))")
         if let excerpt = hit.excerpt, !excerpt.isEmpty { print("      “\(excerpt.prefix(160))”") }
     }

@@ -22,8 +22,9 @@ struct ResultRow: Identifiable, Equatable {
     let info: [String: String]
     /// The query's words (`Searcher.terms`): what the preview highlights on a page or in a passage.
     let terms: [String]
+    let exact: String?
 
-    init(_ hit: SearchHit, terms: [String] = []) {
+    init(_ hit: SearchHit, terms: [String] = [], exact: String? = nil) {
         id = hit.path
         url = URL(fileURLWithPath: hit.path)
         name = url.lastPathComponent
@@ -47,6 +48,7 @@ struct ResultRow: Identifiable, Equatable {
         size = hit.size
         info = hit.info
         self.terms = terms
+        self.exact = exact
     }
 
     /// The name to show: left to right as Finder shows it, also when it starts in Arabic ("ملاحظة.md", not "md.ملاحظة").
@@ -96,6 +98,12 @@ struct ResultRow: Identifiable, Equatable {
 
     /// Why it's here, in a few words: "Matches the picture", "Matches the frame at 0:06".
     var reason: String {
+        if exact != nil {
+            if segment == .name { return "Exact phrase in the file name" }
+            if segment == .page, let loc { return "Exact phrase on page \(Int(loc))" }
+            return "Exact phrase in the text"
+        }
+        if !matchedWords && !matchedMeaning && terms.isEmpty { return "Matches your filters" }
         guard matchedMeaning else { return matchedWords ? "Has your words" : "Matches its name" }
         let place = loc.map(Self.clock) ?? ""
         let page = loc.map { "page \(Int($0))" } ?? "a page"
@@ -223,10 +231,11 @@ struct ResultSet: Equatable {
 
     init(_ hits: [SearchHit], query: String = "", rowsPerGroup: Int = .max) {
         let strong = Searcher.strongCount(hits)
-        let terms = Searcher.terms(query)
+        let parsed = SearchQuery(query)
+        let terms = Searcher.terms(parsed.text)
         var order: [ResultGroupKind] = []
         var byGroup: [ResultGroupKind: [ResultRow]] = [:]
-        ranked = hits.prefix(strong).map { ResultRow($0, terms: terms) }
+        ranked = hits.prefix(strong).map { ResultRow($0, terms: terms, exact: parsed.phrases.first) }
         for row in ranked {
             let group = ResultGroupKind(row.kind)
             if byGroup[group] == nil { order.append(group) }
@@ -235,7 +244,7 @@ struct ResultSet: Equatable {
         groups = order.map {
             ResultGroup(kind: $0, rows: Array(byGroup[$0]!.prefix(rowsPerGroup)), total: byGroup[$0]!.count)
         }
-        weaker = hits.dropFirst(strong).map { ResultRow($0, terms: terms) }
+        weaker = hits.dropFirst(strong).map { ResultRow($0, terms: terms, exact: parsed.phrases.first) }
     }
 
     var strongRows: [ResultRow] { groups.flatMap(\.rows) }

@@ -86,6 +86,45 @@ import WinSDK
         #expect(try Searcher(store: store).search("invoice", queryVector: nil).isEmpty)
     }
 
+    @Test func phraseRanksFirstAndSelectsItsOwnSegmentWithinScope() throws {
+        let store = try IndexStore(directory: folder)
+        let query = "quantization design agent"
+        let vector = FakeEmbedder.vector(for: "meaning")
+        let other = try store.insert(file("/notes/other.png", inode: 1))
+        let target = try store.insert(file("/notes/target.png", inode: 2))
+        let outside = try store.insert(file("/notes-old/outside.png", inode: 3))
+        try store.addSegment(file: other, kind: .ocr, modality: .text, text: "agent design quantization", vector: vector)
+        try store.addSegment(file: target, kind: .ocr, modality: .text, loc: 1, text: "AI agent", vector: vector)
+        try store.addSegment(file: target, kind: .ocr, modality: .text, loc: 2,
+                             text: "Agent " + String(repeating: "other ", count: 40) + "QDA（Quantization Design Agent）")
+        try store.db.transaction {
+            for i in 0..<40 {
+                try store.addSegment(file: outside, kind: .ocr, modality: .text, text: query,
+                                     vector: FakeEmbedder.vector(for: "other \(i)"))
+            }
+        }
+        store.scope = ["/notes"]
+        let searcher = try Searcher(store: store)
+        for embedding: [Float]? in [nil, vector] {
+            let hits = try searcher.search(query, queryVector: embedding)
+            #expect(hits.map(\.path) == ["/notes/target.png", "/notes/other.png"])
+            #expect(hits.first?.loc == 2)
+            #expect(hits.first?.excerpt?.contains("QDA（«Quantization» «Design» «Agent»）") == true)
+        }
+    }
+
+    @Test func folderWordsAndStemmedFormsDoNotEarnTheBodyPhraseBonus() throws {
+        let store = try IndexStore(directory: folder)
+        try store.insert(file("/design agent/a.png", inode: 1))
+        let plural = try store.insert(file("/notes/b.png", inode: 2))
+        let exact = try store.insert(file("/notes/c.png", inode: 3))
+        try store.addSegment(file: plural, kind: .ocr, modality: .text, text: "design agents")
+        try store.addSegment(file: exact, kind: .ocr, modality: .text, text: "Design Agent")
+        let hits = try Searcher(store: store).search("design agent", queryVector: nil)
+        #expect(hits.map(\.path) == ["/notes/c.png", "/design agent/a.png", "/notes/b.png"])
+        #expect(hits.map(\.score) == [4, 2, 2])
+    }
+
     @Test func tinyFoldersKeepTheGlobalMeaningScaleAndFilterBeforeRanking() throws {
         let store = try IndexStore(directory: folder)
         let vector = FakeEmbedder.vector(for: "flower")

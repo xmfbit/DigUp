@@ -906,6 +906,15 @@ nonisolated final class Engine: @unchecked Sendable {
         var id: String { path }
     }
 
+    func indexedExtensions(code: Bool) async -> [String] {
+        await withCheckedContinuation { continuation in
+            searchQueue.async { [self] in
+                let store = code ? codeStore : searchStore
+                continuation.resume(returning: (try? store?.indexedExtensions()) ?? [])
+            }
+        }
+    }
+
     /// What's indexed under each folder; `code`: each code folder, in the code index.
     func rootSummaries(code: Bool = false) async -> [RootSummary] {
         await withCheckedContinuation { continuation in

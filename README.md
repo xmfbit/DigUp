@@ -184,6 +184,24 @@ them with PDFium, ffmpeg, stb and miniz, and the app around it is built with [Ta
 The index remembers which model version made its vectors. An update that leaves the vectors unchanged keeps your
 index, and a test checks every llama.cpp update against stored reference vectors before it ships.
 
+## Advanced search
+
+In the Mac search window, click the filter icon beside the search field or press **⇧⌘F**.
+Select file types and folders in the sidebar. The field updates as you select them, and editing
+the field updates the sidebar. Reset removes the file and folder filters while keeping your words.
+You can also type these queries in the hotkey panel or pass them to the CLI.
+
+| Query | What it finds |
+| --- | --- |
+| `quantization aware training filetype:pdf` | Hybrid results limited to PDFs |
+| `filetype:pdf,md in:"~/Research Notes"` | Recently modified PDFs and Markdown files in that folder and its subfolders |
+| `"quantization design agent" in:~/Documents in:~/Downloads` | Files containing the phrase in either folder |
+
+Double quotes (straight or curly) require the words in order, ignoring case and differences in
+whitespace. Punctuation matters. A phrase must occur in a file name or a single indexed passage,
+such as a PDF page. Multiple quoted phrases must all occur in the file. Other words affect ranking.
+Folder and type filters only narrow the current search. They never add folders to the index.
+
 ## Folder search from the command line
 
 This fork adds folder filters to the standalone CLI. It uses the app's existing index. On macOS, build from

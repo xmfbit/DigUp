@@ -187,6 +187,7 @@ final class SearchPanelController {
         isCode = codeText != nil
         let code = isCode
         let text = codeText ?? typed
+        let plain = SearchQuery(text).text
         guard !typed.isEmpty else {
             results = .empty
             selection = nil
@@ -212,11 +213,11 @@ final class SearchPanelController {
         }
         // Meaning results show once typing pauses, but they're computed now (embedding, then search), so they're
         // ready by then: the pause is the whole wait.
-        engine.embedAhead(text, code: code)
+        if !plain.isEmpty { engine.embedAhead(plain, code: code) }
         let showAt = ContinuousClock.now + Self.typingPause   // counted from the keystroke, not from when the task runs
         meaningTask = Task {
             let embedStarted = Date()
-            let vector = await engine.embedQuery(text, code: code)
+            let vector = plain.isEmpty ? nil : await engine.embedQuery(plain, code: code)
             guard !Task.isCancelled, current == generation else { return }
             let searchStarted = Date()
             let hits = await engine.search(text, vector: vector, prefixLast: false, code: code)
@@ -224,7 +225,7 @@ final class SearchPanelController {
             try? await Task.sleep(until: showAt, tolerance: .milliseconds(1), clock: .continuous)
             guard !Task.isCancelled, current == generation else { return }
             finalGeneration = current
-            show(hits, query: text, phase: vector == nil ? .wordsOnly : .meaning)
+            show(hits, query: text, phase: vector == nil && !plain.isEmpty ? .wordsOnly : .meaning)
             let shown = Date(), keystroke = typedAt
             log("search \"\(typed)\": \(vector == nil ? "words only" : "meaning") \(hits.count) hits "
                 + "(\(results.strongRows.count) strong) · embed \(ms(since: embedStarted, until: searchStarted)) · "
