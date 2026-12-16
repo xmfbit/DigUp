@@ -30,6 +30,10 @@ public struct SearchHit: Sendable {
 /// gives an honest "nothing found". Words rescue what a vector can't hold exactly: codes, IDs and names.
 public final class Searcher {
     let store: IndexStore
+    // Snapshot the folder selection for candidate files and keyword matching, even across reloads.
+    private let fileScope: String
+    private let segmentScope: String
+    private let bindings: [SQLValue]
     private var matrix: VectorStorage?   // rows × 768 float16, row-major
     private var rowFile: [Int64] = []
     private var rowSegment: [Int64] = []
@@ -51,6 +55,9 @@ public final class Searcher {
     /// uses that to stay small while idle: 20k vectors are ~30 MB.
     public init(store: IndexStore, loadVectors: Bool = true) throws {
         self.store = store
+        fileScope = store.scopeSQL
+        segmentScope = store.segmentScopeSQL
+        bindings = store.scopeValues
         if loadVectors { try reload() } else { try reloadFiles() }
     }
 
@@ -59,6 +66,7 @@ public final class Searcher {
         releaseVectors()
         try reloadFiles()
         var rows = 0
+        // Meaning needs the full index as its reference population. A single-vector folder alone always has z = 0.
         try store.db.query("SELECT COUNT(*) FROM segments WHERE vec IS NOT NULL") { rows = Int($0.int(0)) }
         guard let matrix = VectorStorage(rows: rows) else {
             vectorsLoaded = true   // nothing to load
@@ -99,7 +107,7 @@ public final class Searcher {
 
     private func reloadFiles() throws {
         fileKind.removeAll(keepingCapacity: true)
-        try store.db.query("SELECT id, kind FROM files") { row in
+        try store.db.query("SELECT id, kind FROM files WHERE 1\(fileScope)", bindings) { row in
             fileKind[row.int(0)] = FileKind(rawValue: row.text(1) ?? "")
         }
         vectorSource = try store.meta("vector_source")
@@ -117,7 +125,12 @@ public final class Searcher {
         let wordWeight = wordWeight ?? (isCode ? Self.codeWordWeight : Self.wordWeight)
         if queryVector != nil, !vectorsLoaded { try reload() }
         let fileKind = self.fileKind
-        let allowed = { (file: Int64) -> Bool in kinds == nil || fileKind[file].map { kinds!.contains($0) } ?? false }
+        let unrestricted = fileScope.isEmpty && kinds == nil
+        let allowed = { (file: Int64) -> Bool in
+            if unrestricted { return true }
+            guard let kind = fileKind[file] else { return false }   // reloadFiles includes only in-scope IDs
+            return kinds?.contains(kind) ?? true
+        }
 
         // Meaning: score every vector on this query's scale (`meaning`), keep each file's best segment.
         var best: [Int64: (z: Double, cosine: Double, row: Int)] = [:]
@@ -152,8 +165,8 @@ public final class Searcher {
             try store.db.query("""
                 SELECT s.file, s.id, snippet(fts, 1, '«', '»', '…', 12), fts.original FROM fts
                 JOIN segments s ON s.id = fts.rowid
-                WHERE fts MATCH ? ORDER BY bm25(fts, 3.0, 1.0) LIMIT 1000
-                """, [.text(patterns.joined(separator: " OR "))]) { row in
+                WHERE fts MATCH ?\(segmentScope) ORDER BY bm25(fts, 3.0, 1.0) LIMIT 1000
+                """, [.text(patterns.joined(separator: " OR "))] + bindings) { row in
                 let file = row.int(0)
                 guard words.count < 100, allowed(file), seen.insert(file).inserted else { return }
                 // Text that normalizing changed is quoted as it's written (with its hamza, harakat, joiners).
@@ -402,7 +415,9 @@ public final class Searcher {
     /// Whether keyword search finds `pattern` in any file.
     private func isIndexed(_ pattern: String) throws -> Bool {
         var found = false
-        try store.db.query("SELECT 1 FROM fts WHERE fts MATCH ? LIMIT 1", [.text(pattern)]) { _ in found = true }
+        let join = segmentScope.isEmpty ? "" : " JOIN segments s ON s.id = fts.rowid"
+        try store.db.query("SELECT 1 FROM fts\(join) WHERE fts MATCH ?\(segmentScope) LIMIT 1",
+                           [.text(pattern)] + bindings) { _ in found = true }
         return found
     }
 

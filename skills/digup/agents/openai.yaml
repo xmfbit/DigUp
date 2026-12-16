@@ -1,0 +1,4 @@
+interface:
+  display_name: "DigUp"
+  short_description: "Search local DigUp indexes by folder and content"
+  default_prompt: "Use $digup to find matching indexed files in the requested folder and verify the best matches."

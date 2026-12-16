@@ -14,9 +14,9 @@ let usage = """
       digup estimate <folder>... [--json]     what would be indexed, and how long the first pass takes
       digup index <folder>... [--limit N]     sync the index with these folders, embed what's new, then the rest
                                               of long PDFs and documents
-      digup search <words>... [--kind K,K] [-n 10] [--json]
+      digup search <words>... [--in DIR]... [--kind K,K] [-n 10] [--code] [--keywords-only] [--json]
                                               "code: <words>" searches the code index
-      digup status                            what's in the index
+      digup status [--in DIR]... [--code] [--json]   file states and index coverage
       digup speed [--model [--if-needed] [--when-quiet S] [--tries N]] [--json]
                                               this machine's speed next to the M4 Pro behind the estimates, and
                                               what indexing has measured here (costs.json in the index folder);
@@ -35,7 +35,9 @@ let usage = """
 
     Options:
       --index DIR          index folder (default: DigUp's Application Support folder; see `digup status`)
-      --code               estimate, index or show the code index of these folders (code.sqlite in the index
+      --in DIR             search or count indexed files under DIR, including subfolders (repeat for a union)
+      --keywords-only      search names and text without loading the embedding model or vectors
+      --code               estimate, index, search or show the code index (code.sqlite in the index
                            folder): source files, their repos' docs and notebooks, minus what git ignores
       --kind K,K           screenshot, image, pdf, doc, audio, video
       --include-code       also index loose source code and data files as documents (outside code projects)
@@ -66,14 +68,20 @@ struct Arguments {
     static let valued: Set<String> = ["--index", "--limit", "--kind", "-n", "--zgate", "--word-weight", "--new-limit",
                                       "--linger", "--shot-tokens", "--code-stretch", "--encoder-idle", "--to",
                                       "--memory-limit", "--time-limit", "--tries", "--when-quiet"]
-    static let repeated: Set<String> = ["--exclude", "--exclude-ext", "--code-root", "--code-exclude"]
+    static let repeated: Set<String> = ["--in", "--exclude", "--exclude-ext", "--code-root", "--code-exclude"]
 
     init(_ raw: ArraySlice<String>) throws {
         var index = raw.startIndex
         while index < raw.endIndex {
             let argument = raw[index]
+            if argument == "--" {
+                positional.append(contentsOf: raw[(index + 1)...])
+                break
+            }
             if Self.valued.contains(argument) || Self.repeated.contains(argument) {
-                guard index + 1 < raw.endIndex else { throw CLIError("\(argument) needs a value") }
+                guard index + 1 < raw.endIndex, !raw[index + 1].hasPrefix("--") else {
+                    throw CLIError("\(argument) needs a value")
+                }
                 if Self.repeated.contains(argument) {
                     lists[argument, default: []].append(raw[index + 1])
                 } else {
@@ -100,6 +108,30 @@ struct Arguments {
 
     func store() throws -> IndexStore {
         try IndexStore(directory: indexFolder, file: code ? IndexStore.codeFile : IndexStore.mainFile)
+    }
+
+    /// Search and status share the app's database without creating or migrating it.
+    func reader(code: Bool) throws -> IndexStore {
+        let folders = try lists["--in"]?.map { path in
+            guard !path.isEmpty else { throw CLIError("--in needs a folder") }
+            let url = Self.folderURL(path)
+            guard Self.isFolder(url) else { throw CLIError("not a folder: \(path)") }
+            return url.path
+        }
+        let name = code ? IndexStore.codeFile : IndexStore.mainFile
+        let file = indexFolder.appendingPathComponent(name)
+        guard FileManager.default.fileExists(atPath: file.path) else {
+            throw CLIError("no index at \(file.path); check --index and whether this index is enabled")
+        }
+        do {
+            let store = try IndexStore(directory: indexFolder, file: name, readOnly: true)
+            store.scope = folders
+            return store
+        } catch let error as Database.Failure where error.isAccessError {
+            // Do not use immutable=1 here. The app may start writing during a search.
+            throw CLIError("\(error) at \(file.path). Check read access and keep DigUp running, or refresh "
+                           + "a standalone index in a writable directory. SQLite may need -wal and -shm files.")
+        }
     }
 
     var options: IndexOptions {
@@ -194,7 +226,7 @@ func skippedLine(_ skipped: [String: Int]) -> String {
 // MARK: Commands
 
 /// The embedding runtime: llama.cpp in this process, or the worker in $DIGUP_WORKER_DIR (the mlx-vlm reference).
-func makeEmbedder(textOnly: Bool, log: URL, qos: QualityOfService = .default) throws -> any Embedder {
+func makeEmbedder(textOnly: Bool, log: URL?, qos: QualityOfService = .default) throws -> any Embedder {
     if var config = try WorkerConfig.fromEnvironment() {
         config.log = log
         config.qos = qos
@@ -348,10 +380,10 @@ func statesLine(_ states: [String: Int]) -> String {
 
 /// Embeds queries with the text model alone (0.3B params, ~0.25 GB): the query encoder. `prompt`: the search's
 /// (`Prompts.query`, or `Prompts.codeQuery` for the code index).
-func queryVectors(_ queries: [String], store: IndexStore, searcher: Searcher,
+func queryVectors(_ queries: [String], log: URL?, searcher: Searcher,
                   prompt: (String) -> String = Prompts.query) throws -> [[Float]]? {
     guard searcher.vectorCount > 0, !queries.isEmpty else { return nil }
-    let worker = try makeEmbedder(textOnly: true, log: store.directory.appendingPathComponent("worker-query.log"))
+    let worker = try makeEmbedder(textOnly: true, log: log)
     defer { worker.close() }
     if let source = searcher.vectorSource, source != worker.info.vectorSource {
         throw CLIError("index vectors come from \(source) but the query encoder is \(worker.info.vectorSource)")
@@ -360,20 +392,22 @@ func queryVectors(_ queries: [String], store: IndexStore, searcher: Searcher,
 }
 
 func search(_ args: Arguments) throws {
-    var query = args.positional.joined(separator: " ")
+    let input = args.positional.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+    let codeText = CodeQuery.text(of: input)
+    let code = args.code || codeText != nil
+    let query = codeText ?? input
     guard !query.isEmpty else { throw CLIError("search for what?") }
-    let code = CodeQuery.text(of: query)
-    if let code { query = code }
-    guard !query.isEmpty else { throw CLIError("search the code for what?") }
-    let store = try IndexStore(directory: args.indexFolder, file: code == nil ? IndexStore.mainFile : IndexStore.codeFile)
-    let searcher = try Searcher(store: store)
+    guard let limit = Int(args.values["-n"] ?? "10"), limit > 0 else { throw CLIError("-n needs a positive integer") }
+    let kinds = try args.kinds()
+    let store = try args.reader(code: code)
+    let wordsOnly = args.flags.contains("--keywords-only")
+    let searcher = try Searcher(store: store, loadVectors: !wordsOnly)
     let started = Date()
-    let vector = try queryVectors([query], store: store, searcher: searcher,
-                                  prompt: code == nil ? Prompts.query : Prompts.codeQuery)?.first
+    let vector = try queryVectors([query], log: nil, searcher: searcher,
+                                  prompt: code ? Prompts.codeQuery : Prompts.query)?.first
     let encoded = Date()
-    let hits = try searcher.search(query, queryVector: vector, kinds: try args.kinds(),
-                                   limit: args.values["-n"].flatMap(Int.init) ?? 10, zGate: args.zGate,
-                                   wordWeight: args.wordWeight)
+    let hits = try searcher.search(query, queryVector: vector, kinds: kinds, limit: limit,
+                                   zGate: args.zGate, wordWeight: args.wordWeight)
     let searched = Date()
     if args.flags.contains("--json") {
         let rows = hits.map(hitFields)
@@ -396,8 +430,20 @@ func search(_ args: Arguments) throws {
 }
 
 func status(_ args: Arguments) throws {
-    let store = try args.store()
+    guard args.positional.isEmpty else { throw CLIError("use status --in DIR to check a folder") }
+    let store = try args.reader(code: args.code)
     let counts = try store.counts()
+    if args.flags.contains("--json") {
+        let result: [String: Any] = [
+            "index": store.file.path, "folders": store.scope ?? [],
+            "files": counts.byKindAndState.values.reduce(0) { $0 + $1.values.reduce(0, +) },
+            "by_kind_and_state": counts.byKindAndState, "vectors": counts.vectors, "segments": counts.segments,
+            "unfinished": counts.unfinished, "left": counts.left,
+        ]
+        print(String(decoding: try JSONSerialization.data(withJSONObject: result, options: [.sortedKeys]), as: UTF8.self))
+        return
+    }
+    if let folders = store.scope { print("under: \(folders.map(tilde).joined(separator: ", "))") }
     print("index: \(tilde(store.file.path))")
     print("vectors: \(number(counts.vectors)) in \(number(counts.segments)) segments")
     for kind in FileKind.allCases {
@@ -627,7 +673,8 @@ func evaluate(_ args: Arguments) throws {
         let searcher = try Searcher(store: store)
         searchers[code] = searcher
         let indices = texts.indices.filter { isCode[$0] == code }
-        let embedded = try queryVectors(indices.map { texts[$0] }, store: store, searcher: searcher,
+        let embedded = try queryVectors(indices.map { texts[$0] },
+                                        log: store.directory.appendingPathComponent("worker-query.log"), searcher: searcher,
                                         prompt: code ? Prompts.codeQuery : Prompts.query)
         for (index, vector) in zip(indices, embedded ?? []) { vectors[index] = vector }
     }
@@ -696,6 +743,20 @@ do {
         exit(0)
     }
     let args = try Arguments(raw.dropFirst())
+    if args.flags.contains("-h") || args.flags.contains("--help") {
+        print(usage)
+        exit(0)
+    }
+    if command == "search" || command == "status" {
+        var allowed: Set<String> = ["--in", "--index", "--code", "--json"]
+        if command == "search" { allowed.formUnion(["--keywords-only", "--kind", "-n", "--zgate", "--word-weight"]) }
+        let supplied = args.flags.union(args.values.keys).union(args.lists.keys)
+        if let invalid = supplied.subtracting(allowed).sorted().first {
+            throw CLIError("unsupported option for \(command): \(invalid)")
+        }
+    } else if args.lists["--in"] != nil {
+        throw CLIError("--in applies only to search and status")
+    }
     if ["index-service", "worker", "search-service", "download-model"].contains(command)
         || command == "estimate" && args.flags.contains("--json") {
         ParentWatch.start()   // an app's helper goes when the app does

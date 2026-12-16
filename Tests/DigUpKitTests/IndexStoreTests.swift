@@ -65,6 +65,68 @@ import WinSDK
         #expect(try store.pendingCount() == 2)
     }
 
+    @Test func searchScopesKeywordsBeforeTheCandidateLimitAndPrefixCheck() throws {
+        let store = try IndexStore(directory: folder)
+        let outside = try store.insert(file("/notes-old/token.png", inode: 1))
+        let inside = try store.insert(file("/notes/deep/diagram.png", inode: 2))
+        try store.db.transaction {
+            for _ in 0..<1001 {
+                try store.addSegment(file: outside, kind: .ocr, modality: .text, text: "invoice")
+            }
+            try store.addSegment(file: inside, kind: .ocr, modality: .text, text: "a long invoice with tokenization")
+        }
+        store.scope = ["/notes/"]
+        let searcher = try Searcher(store: store, loadVectors: false)
+        for word in ["invoice", "token"] {
+            let hits = try searcher.search(word, queryVector: nil, limit: 1)
+            #expect(hits.map(\.path) == ["/notes/deep/diagram.png"])
+        }
+        #expect(try searcher.search("invoice", queryVector: nil, kinds: [.doc]).isEmpty)
+        store.scope = []
+        #expect(try Searcher(store: store).search("invoice", queryVector: nil).isEmpty)
+    }
+
+    @Test func tinyFoldersKeepTheGlobalMeaningScaleAndFilterBeforeRanking() throws {
+        let store = try IndexStore(directory: folder)
+        let vector = FakeEmbedder.vector(for: "flower")
+        // The strongest match outside the scope wins the tie by file ID. No file name matches the query.
+        for (index, path) in ["/ab/outside.png", "/a/one.png", "/b c/two.png"].enumerated() {
+            let id = try store.insert(file(path, inode: UInt64(index + 1)))
+            try store.addSegment(file: id, kind: .image, modality: .image, vector: vector)
+        }
+        for i in 0..<40 {
+            let id = try store.insert(file("/other/\(i).png", inode: UInt64(i + 4)))
+            try store.addSegment(file: id, kind: .image, modality: .image, vector: FakeEmbedder.vector(for: "\(i)"))
+        }
+        let all = try Searcher(store: store).search("flower", queryVector: vector)
+        #expect(all.first?.path == "/ab/outside.png")
+        for scope in [["/a"], ["/a", "/b c", "/a"]] {
+            let expected = all.filter { scope.contains(FolderSelection.parent($0.path)) }
+            #expect(expected.count == Set(scope).count)
+            store.scope = scope
+            let searcher = try Searcher(store: store, loadVectors: false)
+            store.scope = nil
+            let hits = try searcher.search("flower", queryVector: vector)
+            #expect(hits.map(\.path) == expected.map(\.path))
+            #expect(hits.map(\.z) == expected.map(\.z))
+            let top = try searcher.search("flower", queryVector: vector, limit: 1)
+            #expect(top.first?.path == "/a/one.png")
+        }
+    }
+
+    @Test func readOnlySearchCannotCreateOrChangeAnIndex() throws {
+        #expect(throws: Database.Failure.self) { try IndexStore(directory: folder, readOnly: true) }
+        let writer = try IndexStore(directory: folder, file: IndexStore.codeFile)
+        try writer.insert(file("/project/searchWidget.swift", inode: 1))
+        try writer.insert(file("/project-old/searchWidget.swift", inode: 2))
+        let reader = try IndexStore(directory: folder, file: IndexStore.codeFile, readOnly: true)
+        reader.scope = ["/project"]
+        #expect(throws: Database.Failure.self) { try reader.setMeta("test", "no") }
+        let hits = try Searcher(store: reader).search("searchWidget", queryVector: nil)
+        #expect(hits.map(\.path) == ["/project/searchWidget.swift"])
+        #expect(try reader.counts().byKindAndState["image"]?["pending"] == 1)
+    }
+
     @Test func aFileTheHelperStoppedOnIsNotReadAgain() throws {
         let store = try IndexStore(directory: folder)
         try store.insert(file("/a/stuck.pdf", inode: 1))

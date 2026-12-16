@@ -9,20 +9,32 @@ import CSQLite   // the amalgamation in Vendor/sqlite, with FTS5 (scripts/fetch-
 public final class Database {
     public struct Failure: Error, CustomStringConvertible {
         public let message: String
+        let code: Int32?
+        init(message: String, code: Int32? = nil) {
+            self.message = message
+            self.code = code
+        }
+        public var isAccessError: Bool { code == SQLITE_CANTOPEN || code == SQLITE_READONLY || code == SQLITE_PERM }
         public var description: String { message }
     }
 
     let handle: OpaquePointer
 
-    public init(path: String) throws {
+    public init(path: String, readOnly: Bool = false) throws {
         var db: OpaquePointer?
-        guard sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil) == SQLITE_OK, let db else {
+        let flags = readOnly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
+        let result = sqlite3_open_v2(path, &db, flags, nil)
+        guard result == SQLITE_OK, let db else {
             let message = db.map { String(cString: sqlite3_errmsg($0)) } ?? "cannot open \(path)"
             sqlite3_close(db)
-            throw Failure(message: message)
+            throw Failure(message: message, code: result)
         }
         handle = db
         sqlite3_busy_timeout(db, 5000)
+        if readOnly {
+            try execute("PRAGMA mmap_size = 1073741824")
+            return
+        }
         // Two processes opening a new index at once (a shell starts its search and index helpers together): the switch
         // to WAL can fail at once with "database is locked" rather than wait (SQLite's rule against deadlocks), so it's
         // tried again for up to five seconds.
@@ -48,7 +60,7 @@ public final class Database {
         guard sqlite3_exec(handle, sql, nil, nil, &error) == SQLITE_OK else {
             let message = error.map { String(cString: $0) } ?? errorMessage
             sqlite3_free(error)
-            throw Failure(message: "\(message) (in: \(sql.prefix(120)))")
+            throw Failure(message: "\(message) (in: \(sql.prefix(120)))", code: sqlite3_errcode(handle))
         }
     }
 
@@ -104,7 +116,7 @@ public final class Statement {
     init(_ db: Database, _ sql: String) throws {
         var statement: OpaquePointer?
         guard sqlite3_prepare_v2(db.handle, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
-            throw Database.Failure(message: "\(db.errorMessage) (in: \(sql.prefix(160)))")
+            throw Database.Failure(message: "\(db.errorMessage) (in: \(sql.prefix(160)))", code: sqlite3_errcode(db.handle))
         }
         self.statement = statement
         self.db = db
@@ -132,7 +144,7 @@ public final class Statement {
         switch sqlite3_step(statement) {
         case SQLITE_ROW: return true
         case SQLITE_DONE: return false
-        default: throw Database.Failure(message: db.errorMessage)
+        default: throw Database.Failure(message: db.errorMessage, code: sqlite3_errcode(db.handle))
         }
     }
 

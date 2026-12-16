@@ -2,6 +2,9 @@
 
 <h1 align="center">DigUp</h1>
 
+**Looking for the standalone CLI?** [Download the Apple Silicon build](https://github.com/xmfbit/DigUp/releases)
+and follow the [CLI installation guide](docs/cli.md). The app downloads below are upstream releases.
+
 <p align="center"><b>Describe it. Dig it up.</b><br>
 Search the files on your computer by what's in them, with Google DeepMind's
 <a href="https://huggingface.co/google/embeddinggemma-2">EmbeddingGemma 2</a>.</p>
@@ -180,6 +183,55 @@ them with PDFium, ffmpeg, stb and miniz, and the app around it is built with [Ta
 
 The index remembers which model version made its vectors. An update that leaves the vectors unchanged keeps your
 index, and a test checks every llama.cpp update against stored reference vectors before it ships.
+
+## Folder search from the command line
+
+This fork adds folder filters to the standalone CLI. It uses the app's existing index. On macOS, build from
+this checkout with the [prerequisites below](#build-from-source). The installed app can stay where it is.
+
+```sh
+scripts/build-llama.sh
+swift build -c release --product digup
+mkdir -p "$HOME/.local/bin" "${CODEX_HOME:-$HOME/.codex}/skills"
+install -m 755 .build/release/digup "$HOME/.local/bin/digup"
+cp -R skills/digup "${CODEX_HOME:-$HOME/.codex}/skills/"
+```
+
+With `~/.local/bin` on your PATH, run any of these commands. In a new Codex session, the
+[DigUp skill](skills/digup/SKILL.md) is available as `$digup`.
+
+```sh
+digup status --in "$HOME/Documents" --json
+digup search --in "$HOME/Documents" --kind doc,pdf -n 5 --json -- "travel reimbursement"
+digup search --in "$HOME/Documents" --in "$HOME/Downloads" --keywords-only "ACME"
+digup search --code --in "$PWD" --json "retry with backoff"
+```
+
+- Each `--in DIR` includes that folder and its descendants. Multiple folders form a union. Filtering happens
+  before candidate limits. Semantic scoring uses the whole index for its reference scale, even in a tiny folder.
+  Only files from the selected folders can appear in results.
+- `search` and `status` open an existing database read-only. SQLite may create [WAL side files](docs/cli.md#search-the-apps-index).
+  Use `--index DIR` to select another index directory.
+  `--code` selects the separate code index. These commands never add folders to the app.
+- Search JSON is a ranked array with a path, score and segment information per file. No matches yields `[]`.
+  A missing folder or database returns a nonzero exit code and an error on stderr. Status JSON shows the
+  total file count and states by kind. Files marked `pending` may still be searchable only by name.
+- `--keywords-only` skips the embedding model. For hybrid search without GPU access, set `DIGUP_DEVICE=cpu`.
+
+### Publishing CLI builds
+
+The [CLI release workflow](.github/workflows/cli-release.yml) tests the Swift package, checks the macOS arm64
+binary and runs folder searches with the extracted archive. Branch builds produce Actions artifacts only.
+Push a new tag from a tested commit containing the workflow to publish the archive and `SHA256SUMS`.
+For example, with your fork configured as the `fork` remote, the next preview could be published with
+
+```sh
+git tag -a cli-v0.1.0-rc.2 -m "DigUp CLI 0.1.0-rc.2"
+git push fork refs/tags/cli-v0.1.0-rc.2
+```
+
+Tags ending in `-alpha.N`, `-beta.N` or `-rc.N` create prereleases. A plain `cli-vX.Y.Z` creates a stable
+release. Choose a fresh version for each release. The publish job uses the repository's GitHub token.
 
 ## Build from source
 
