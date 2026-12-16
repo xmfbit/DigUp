@@ -27,6 +27,10 @@ final class SearchWindowController: NSObject, NSWindowDelegate {
             search.filter = kind
             search.query = query
         }
+        if !AppController.offscreen {
+            if NSApp.isHidden { NSApp.unhide(nil) }
+            if window.isMiniaturized { window.deminiaturize(nil) }
+        }
         app.present(window)
         if !AppController.offscreen { window.makeFirstResponder(search.field) }
         installKeyMonitor()
@@ -47,6 +51,7 @@ final class SearchWindowController: NSObject, NSWindowDelegate {
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
         window.title = "DigUp"
+        window.collectionBehavior.insert(.moveToActiveSpace)
         window.minSize = NSSize(width: 820, height: 520)
         window.isReleasedWhenClosed = false
         window.delegate = self

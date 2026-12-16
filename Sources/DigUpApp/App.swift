@@ -43,10 +43,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DebugHooks.run(app)
     }
 
-    /// Opening the app again (from Finder or Spotlight) while it runs: show its window.
+    /// A panel or a window on another Space can make the app count as visible.
+    /// An explicit reopen from Finder, Spotlight or the Dock should still bring up search.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !flag { app?.showSearchWindow() }
-        return true
+        guard let app, sender.modalWindow == nil else { return true }
+        if let onboarding = app.onboarding, onboarding.isVisible {
+            onboarding.show()
+        } else {
+            app.showSearchWindow()
+        }
+        return false
     }
 
     /// Another copy is running (a second copy of the app, launched from elsewhere). Dev and test runs, which keep their

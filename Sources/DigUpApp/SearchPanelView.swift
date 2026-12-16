@@ -50,6 +50,18 @@ struct SearchPanelView: View {
                     .background(Capsule().fill(Color.primary.opacity(0.07)))
                     .help(controller.model.statusLine)
             }
+            Button {
+                controller.openInWindow()
+            } label: {
+                Image(systemName: "arrow.up.left.and.arrow.down.right")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Open Search Window")
+            .help("Open Search Window (⌘O)")
         }
         .padding(.horizontal, 18)
         .frame(height: SearchPanelController.fieldHeight)
